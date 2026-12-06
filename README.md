@@ -26,6 +26,14 @@ Notes:
 - Migrations are not run. Run them yourself after checking `.env`.
 - Point DNS at the server before saying yes to certbot.
 
+## Troubleshooting
+
+- **"Failed at step: ..."**: read the terminal output above the box. Delete the half-made folder before trying again: `sudo rm -rf /var/www/html/<folder>`
+- **Clone fails with "Permission denied (publickey)"**: the server's SSH key isn't added to GitHub/Bitbucket yet.
+- **"Vhost already exists"**: that domain is already set up in `/etc/apache2/sites-available/`.
+- **certbot skipped or failed**: once DNS is ready, run the command shown at the end, for example `sudo certbot --apache -d example.com -d www.example.com`.
+- **PDF (Browsershot) can't find Chrome**: it only works when PHP runs as www-data (web requests, queue workers as www-data). For other users, use `->setChromePath()`.
+
 ## Check
 
 ```bash
