@@ -24,7 +24,7 @@ servermanager
 2. Pick **Deploy new site** and answer the prompts.
 3. **Find site**: type part of a domain to list matching vhosts. Pick one to see its domains, vhost and SSL vhost files, certificate expiry, folder, app type and git repo, branch and last commit.
 4. **SSL certificates** lists every certificate with its days left. **Add certificate for a site** picks an enabled site without a certificate and runs certbot for its domains (asks for confirmation first). Pick a certificate to renew it now or delete it; both ask for confirmation first. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
-5. **Cloudflare DNS**: for certificates validated through Cloudflare DNS instead of http. **Set API token** verifies the token with Cloudflare, installs the certbot Cloudflare plugin and saves the token to `/root/.secrets/certbot/cloudflare.ini` (mode 600). **Test renewal** dry-runs every certificate that uses Cloudflare DNS. **Add certificate** issues a certificate for an enabled site through Cloudflare DNS and installs it in Apache.
+5. **Cloudflare DNS**: for certificates validated through Cloudflare DNS instead of http. **Set API token** verifies the token with Cloudflare (account tokens starting `cfat_` also ask for the account ID), installs the certbot Cloudflare plugin and saves the token to `/root/.secrets/certbot/cloudflare.ini` (mode 600). **Test renewal** dry-runs every certificate that uses Cloudflare DNS. **Add certificate** issues a certificate for an enabled site through Cloudflare DNS and installs it in Apache.
 
 Notes:
 - `www.` is added automatically for base domains (`example.com`, `example.com.my`) and not for subdomains (`app.example.com`).

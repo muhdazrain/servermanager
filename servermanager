@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.4.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.4.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -293,14 +293,25 @@ cloudflare() {
     done
 }
 
+# True when Cloudflare reports the token active. Header goes via stdin so the token isn't in the process list.
+cf_verify() {
+    local resp
+    resp=$(printf 'Authorization: Bearer %s' "$1" | curl -sS --max-time 10 -H @- "$2" 2>/dev/null || true)
+    [[ $resp =~ \"status\":\ ?\"active\" ]]
+}
+
 cf_token() {
-    local token resp
-    token=$(wt --passwordbox "Cloudflare API token\n\nCreate it at Cloudflare > My Profile > API Tokens > Create Token, using the \"Edit zone DNS\" template for your domains." 12 "$W") || return 0
+    local token account="" url
+    token=$(wt --passwordbox "Cloudflare API token\n\nCreate it at Cloudflare > My Profile (or your account) > API Tokens > Create Token, using the \"Edit zone DNS\" template for your domains." 12 "$W") || return 0
     [[ $token =~ ^[A-Za-z0-9_-]+$ ]] || { msg "That doesn't look like an API token (letters, numbers, _ and - only)."; return 0; }
-    # Header via stdin so the token doesn't show in the process list.
-    resp=$(printf 'Authorization: Bearer %s' "$token" | curl -sS --max-time 10 -H @- \
-        https://api.cloudflare.com/client/v4/user/tokens/verify 2>/dev/null || true)
-    if [[ ! $resp =~ \"status\":\ ?\"active\" ]]; then
+    # Account-owned tokens (cfat_...) are verified per account; user tokens on /user.
+    url=https://api.cloudflare.com/client/v4/user/tokens/verify
+    if [[ $token == cfat_* ]]; then
+        account=$(wt --inputbox "This is an account token. Cloudflare account ID\n(Cloudflare dashboard > your domain > Overview, right side):" 10 "$W") || return 0
+        [[ $account =~ ^[a-f0-9]{32}$ ]] || { msg "Account ID should be 32 characters (0-9, a-f)."; return 0; }
+        url=https://api.cloudflare.com/client/v4/accounts/$account/tokens/verify
+    fi
+    if ! cf_verify "$token" "$url"; then
         msg "Cloudflare rejected this token (or couldn't be reached). Nothing was saved."
         return 0
     fi
