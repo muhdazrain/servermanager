@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.14.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.15.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -608,15 +608,119 @@ You may be asked for $remote's password in the terminal." 16 "$W" || return 0
     if ((ok == 0)); then msg "Copied $from\nto $to"; else msg "scp failed. See the terminal output."; fi
 }
 
+# Install OS packages (EPEL enabled first on RHEL, where htop, ncdu and others live).
+pkg_install() {
+    if [[ $OS == debian ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+    else
+        rpm -q epel-release >/dev/null || dnf install -y epel-release
+        dnf install -y "$@"
+    fi
+}
+
+# Install a PHP extension (redis, memcached) for the PHP version Apache uses, then restart PHP.
+# Returns non-zero when no package name worked, so callers can point to the pure-PHP alternative.
+php_has_ext() { grep -qix "$1" <<<"$(php -m 2>/dev/null)"; }
+
+php_ext_install() {
+    local ext=$1 v cand fpm cands
+    v=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)
+    php_has_ext "$ext" && return 0
+    if [[ $OS == debian ]]; then
+        cands=("php$v-$ext" "php-$ext")
+    else
+        cands=("php-pecl-$ext" "php-pecl-${ext}6" "php-pecl-${ext}5")
+    fi
+    for cand in "${cands[@]}"; do
+        step "Install $cand"
+        if pkg_install "$cand"; then
+            fpm=$(fpm_service "$(php_ini)")
+            if [[ -n $fpm ]] && systemctl is-active --quiet "$fpm"; then systemctl restart "$fpm" || true; fi
+            apache_reload || true
+            return 0
+        fi
+    done
+    return 1
+}
+
+# "command debian-package rhel-package description"
+ESSENTIALS=(
+    "zip zip zip Create_zip_archives"
+    "unzip unzip unzip Extract_zip_archives"
+    "curl curl curl Transfer_data_from_URLs"
+    "wget wget wget Download_files"
+    "rsync rsync rsync Fast_folder_copy_and_sync_(Migrate_folder_uses_it)"
+    "scp openssh-client openssh-clients Copy_files_over_SSH"
+    "git git git Version_control"
+    "htop htop htop Interactive_process_viewer"
+    "ncdu ncdu ncdu Find_what_uses_disk_space"
+    "tree tree tree Show_folder_trees"
+    "jq jq jq Read_and_filter_JSON"
+    "nano nano nano Simple_text_editor"
+    "crontab cron cronie Scheduled_tasks_(Laravel_scheduler)"
+)
+
+essentials() {
+    local line cmd deb rhel desc items=() picked pkgs=() t
+    for line in "${ESSENTIALS[@]}"; do
+        read -r cmd deb rhel desc <<<"$line"
+        command -v "$cmd" >/dev/null && continue
+        items+=("$cmd" "${desc//_/ }" ON)
+    done
+    ((${#items[@]})) || { msg "All essential tools are installed:\n\n$(for line in "${ESSENTIALS[@]}"; do read -r cmd _ _ desc <<<"$line"; printf '%-8s %s\n' "$cmd" "${desc//_/ }"; done)"; return 0; }
+    picked=$(wt --checklist "Missing tools. Space toggles, Enter installs the checked ones:" 22 "$W" 14 "${items[@]}") || return 0
+    picked=${picked//\"/}
+    [[ -n $picked ]] || return 0
+    for t in $picked; do
+        for line in "${ESSENTIALS[@]}"; do
+            read -r cmd deb rhel desc <<<"$line"
+            [[ $cmd == "$t" ]] && pkgs+=("$([[ $OS == debian ]] && echo "$deb" || echo "$rhel")")
+        done
+    done
+    step "Install ${pkgs[*]}"
+    if pkg_install "${pkgs[@]}"; then
+        [[ ! " ${pkgs[*]} " =~ \ (cron|cronie)\  ]] || systemctl enable --now "$([[ $OS == debian ]] && echo cron || echo crond)" || true
+        msg "Installed: ${pkgs[*]}"
+    else
+        msg "Install failed. See the terminal output."
+    fi
+}
+
+# Redis or Memcached: the server (local only, as the packages default to), started on boot,
+# plus the PHP extension Laravel's phpredis / memcached drivers use.
+cache_server() {
+    local name=$1 bin=$2 deb=$3 rhel=$4 svc_deb=$5 svc_rhel=$6 svc ext=$7 ext_note
+    svc=$([[ $OS == debian ]] && echo "$svc_deb" || echo "$svc_rhel")
+    if command -v "$bin" >/dev/null; then
+        msg "$name is installed.\n\nService:       $svc ($(systemctl is-active "$svc" 2>/dev/null || true))\nPHP extension: $(php_has_ext "$ext" && echo "$ext loaded" || echo "$ext not loaded")"
+        return 0
+    fi
+    wt --yesno "Install $name? This will:\n\n- install $([[ $OS == debian ]] && echo "$deb" || echo "$rhel") and start $svc on boot (listens on localhost only)\n- install the PHP $ext extension and restart PHP" 12 "$W" || return 0
+    step "Install $name"
+    pkg_install "$([[ $OS == debian ]] && echo "$deb" || echo "$rhel")" || { msg "Installing $name failed. See the terminal output."; return 0; }
+    systemctl enable --now "$svc" || true
+    ext_note="PHP $ext extension installed."
+    php_ext_install "$ext" || ext_note="The PHP $ext extension couldn't be installed. $([[ $ext == redis ]] && echo 'Use predis instead: composer require predis/predis and REDIS_CLIENT=predis.')"
+    msg "$name installed, service $svc: $(systemctl is-active "$svc" 2>/dev/null || true).\n\n$ext_note"
+}
+
 plugins() {
-    local choice state
+    local choice state missing=0 line cmd
     while true; do
         state="not installed"
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
-        choice=$(wt --menu "Plugins / libraries:" 13 "$W" 2 \
+        missing=0
+        for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; command -v "$cmd" >/dev/null || missing=$((missing + 1)); done
+        choice=$(wt --menu "Plugins / libraries:" 16 "$W" 5 \
+            essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
+            redis "Redis, cache and queues ($(command -v redis-server >/dev/null && echo installed || echo "not installed"))" \
+            memcached "Memcached, cache ($(command -v memcached >/dev/null && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
             pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))") || return 0
         case $choice in
+            essentials) essentials ;;
+            redis) cache_server Redis redis-server redis-server redis redis-server redis redis ;;
+            memcached) cache_server Memcached memcached memcached memcached memcached memcached memcached ;;
             browsershot) browsershot ;;
             pm2) pm2_plugin ;;
         esac
@@ -822,7 +926,7 @@ main() {
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             5 "PHP settings (upload, memory, timeout)" \
-            6 "Plugins / libraries (Browsershot, PM2)" \
+            6 "Plugins / libraries (tools, Redis, Memcached, PDF, PM2)" \
             7 "Migrate folder to/from another server (rsync/scp)" \
             8 "SSH key for GitHub/Bitbucket" \
             9 "Exit") || exit 0
