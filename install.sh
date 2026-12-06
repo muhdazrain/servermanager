@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Installs servermanager and everything it needs.
+# Usage: curl -fsSL https://raw.githubusercontent.com/muhdazrain/servermanager/main/install.sh | sudo bash
+set -euo pipefail
+
+REPO="muhdazrain/servermanager"
+
+[[ $EUID -eq 0 ]] || { echo "Run as root: sudo bash install.sh"; exit 1; }
+
+# "command packages..." pairs: install packages only when the command is missing.
+deps=(
+    "whiptail whiptail"
+    "git git"
+    "curl curl"
+    "ssh-keygen openssh-client"
+    "apache2ctl apache2"
+    "certbot certbot python3-certbot-apache"
+    "php php libapache2-mod-php php-cli php-mbstring php-xml php-curl php-zip php-bcmath php-intl php-gd unzip"
+    "composer composer"
+)
+
+missing=()
+for dep in "${deps[@]}"; do
+    read -r cmd pkgs <<<"$dep"
+    if command -v "$cmd" >/dev/null; then
+        echo "  present:  $cmd"
+    else
+        echo "  missing:  $cmd -> $pkgs"
+        read -ra list <<<"$pkgs"
+        missing+=("${list[@]}")
+    fi
+done
+
+if ((${#missing[@]})); then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y "${missing[@]}"
+    echo "Installed: ${missing[*]}"
+fi
+
+a2enmod -q rewrite
+
+# BASH_SOURCE is empty when piped through curl, so only then download.
+src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/servermanager"
+if [[ -n ${BASH_SOURCE[0]:-} && -f $src ]]; then
+    install -m 755 "$src" /usr/local/bin/servermanager
+else
+    curl -fsSL "https://raw.githubusercontent.com/$REPO/main/servermanager" -o /tmp/servermanager.$$
+    install -m 755 /tmp/servermanager.$$ /usr/local/bin/servermanager
+    rm -f /tmp/servermanager.$$
+fi
+
+echo
+echo "Done. Type: servermanager"

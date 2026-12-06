@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
+set -euo pipefail
+
+TITLE="Server Manager"
+KEY=/root/.ssh/id_ed25519
+STEP=""
+
+# Base domain = example.com or example.com.my style; everything else is a subdomain.
+# shortcut: second-level list covers common ccTLD patterns, extend it if a base domain is treated as a subdomain.
+is_base_domain() {
+    [[ $1 =~ ^[^.]+\.[a-z]+$ || $1 =~ ^[^.]+\.(com|net|org|edu|gov|co)\.[a-z]{2}$ ]]
+}
+
+valid_domain() {
+    [[ $1 =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]]
+}
+
+selftest() {
+    local d
+    for d in example.com example.com.my example.co.uk; do is_base_domain "$d" || { echo "FAIL: $d should be base"; exit 1; }; done
+    for d in app.example.com app.example.com.my a.b.example.com; do ! is_base_domain "$d" || { echo "FAIL: $d should be subdomain"; exit 1; }; done
+    for d in example.com app.example.com.my; do valid_domain "$d" || { echo "FAIL: $d should be valid"; exit 1; }; done
+    for d in 'x.com;rm' 'Example.com' 'nodot' 'a b.com'; do ! valid_domain "$d" || { echo "FAIL: $d should be invalid"; exit 1; }; done
+    echo "selftest OK"
+}
+
+# whiptail writes the answer to stderr; swap so we can capture it.
+wt() { whiptail --title "$TITLE" "$@" 3>&1 1>&2 2>&3; }
+msg() { whiptail --title "$TITLE" --msgbox "$1" 0 0; }
+step() { STEP=$1; printf '\n\033[1;34m==> %s\033[0m\n' "$1"; }
+
+on_error() {
+    msg "Failed at step: ${STEP:-unknown}
+
+Check the terminal output above. Nothing after this step was run."
+    exit 1
+}
+
+ssh_key() {
+    if [[ ! -f $KEY ]]; then
+        mkdir -p /root/.ssh && chmod 700 /root/.ssh
+        ssh-keygen -t ed25519 -N "" -C "servermanager@$(hostname)" -f "$KEY" >/dev/null
+    fi
+    if ! grep -q bitbucket.org /root/.ssh/known_hosts 2>/dev/null; then
+        ssh-keyscan github.com bitbucket.org >>/root/.ssh/known_hosts 2>/dev/null
+    fi
+    echo
+    echo "Public key (add to GitHub/Bitbucket as a deploy key or account SSH key):"
+    cat "$KEY.pub"
+    msg "Add this public key to GitHub/Bitbucket (also printed in the terminal):
+
+$(cat "$KEY.pub")"
+}
+
+deploy() {
+    local repo branch domain dir type domains www_args=() alias_line="" docroot
+    repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 70) || return 0
+    [[ -n $repo ]] || { msg "Repo URL is required."; return 0; }
+    branch=$(wt --inputbox "Branch:" 8 60 main) || return 0
+    domain=$(wt --inputbox "Domain (example.com or app.example.com):" 8 60) || return 0
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    valid_domain "$domain" || { msg "Invalid domain: $domain"; return 0; }
+    [[ ! -e /etc/apache2/sites-available/$domain.conf ]] || { msg "Vhost already exists: /etc/apache2/sites-available/$domain.conf"; return 0; }
+    dir=$(wt --inputbox "Install folder:" 8 70 "/var/www/html/$domain") || return 0
+    [[ $dir == /* ]] || { msg "Folder must be an absolute path."; return 0; }
+    [[ ! -e $dir ]] || { msg "Folder already exists: $dir"; return 0; }
+    type=$(wt --menu "What kind of application is this?" 12 60 2 \
+        laravel "Laravel application" \
+        standalone "Plain PHP / HTML") || return 0
+
+    domains=$domain
+    if is_base_domain "$domain"; then
+        domains="$domain, www.$domain"
+        www_args=(-d "www.$domain")
+        alias_line="    ServerAlias www.$domain"
+    fi
+
+    wt --yesno "Repo:    $repo
+Branch:  $branch
+Domain:  $domains
+Folder:  $dir
+Type:    $type
+
+Go ahead?" 14 76 || return 0
+
+    trap on_error ERR
+
+    step "Clone $repo"
+    git clone -b "$branch" "$repo" "$dir"
+
+    docroot=$dir
+    if [[ $type == laravel ]]; then
+        [[ -f $dir/artisan ]] || { STEP="Laravel check: no artisan file in $dir"; on_error; }
+        docroot=$dir/public
+        export COMPOSER_ALLOW_SUPERUSER=1
+        step "composer install"
+        composer install --no-dev --optimize-autoloader --no-interaction --working-dir="$dir"
+        step "Laravel setup"
+        [[ -f $dir/.env ]] || cp "$dir/.env.example" "$dir/.env"
+        php "$dir/artisan" key:generate --force
+        php "$dir/artisan" storage:link
+    fi
+
+    step "Set ownership"
+    chown -R "${SUDO_USER:-root}": "$dir"
+    if [[ $type == laravel ]]; then
+        chgrp -R www-data "$dir/storage" "$dir/bootstrap/cache"
+        chmod -R g+w "$dir/storage" "$dir/bootstrap/cache"
+        if wt --yesno "Edit .env now?" 8 40; then "${EDITOR:-nano}" "$dir/.env"; fi
+    fi
+
+    step "Apache vhost"
+    cat >"/etc/apache2/sites-available/$domain.conf" <<EOF
+<VirtualHost *:80>
+    ServerName $domain
+$alias_line
+    DocumentRoot $docroot
+
+    <Directory $docroot>
+        AllowOverride All
+        Require all granted
+    </Directory>
+
+    ErrorLog \${APACHE_LOG_DIR}/$domain-error.log
+    CustomLog \${APACHE_LOG_DIR}/$domain-access.log combined
+</VirtualHost>
+EOF
+    a2enmod -q rewrite
+    a2ensite -q "$domain"
+    apache2ctl configtest
+    systemctl reload apache2
+
+    local url="http://$domain" certcmd="certbot --apache -d $domain ${www_args[*]:-}"
+    if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 60; then
+        step "certbot"
+        certbot --apache -d "$domain" "${www_args[@]}"
+        url="https://$domain"
+    else
+        echo "Run later: $certcmd"
+    fi
+    trap - ERR
+
+    msg "Done.
+
+URL:     $url
+Folder:  $dir
+Type:    $type$([[ $url == https* ]] || printf '\n\nSSL later:\n%s' "$certcmd")"
+}
+
+main() {
+    [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
+    [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+    local choice
+    while true; do
+        choice=$(wt --menu "Choose an option:" 14 60 3 \
+            1 "Deploy new site" \
+            2 "SSH key for GitHub/Bitbucket" \
+            3 "Exit") || exit 0
+        case $choice in
+            1) deploy ;;
+            2) ssh_key ;;
+            3) exit 0 ;;
+        esac
+    done
+}
+
+main "$@"
