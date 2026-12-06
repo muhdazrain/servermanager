@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.1.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.2.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -328,14 +328,17 @@ self_update() {
     [[ $0 == "$INSTALLED" ]] || return 0
     local tmp remote
     tmp=$(mktemp)
-    if curl -fsS --max-time 5 "https://raw.githubusercontent.com/$REPO/main/servermanager" -o "$tmp" 2>/dev/null \
+    echo "Checking for updates (current v$VERSION)..."
+    # GitHub API, not raw.githubusercontent.com: raw is CDN-cached for ~5 minutes and serves stale versions.
+    if curl -fsS --max-time 5 -H "Accept: application/vnd.github.raw" \
+        "https://api.github.com/repos/$REPO/contents/servermanager?ref=main" -o "$tmp" 2>/dev/null \
         && [[ $(head -1 "$tmp") == '#!/usr/bin/env bash' ]] && bash -n "$tmp"; then
         remote=$(sed -n 's/^VERSION="\([0-9.]*\)".*/\1/p' "$tmp" | head -1)
         if [[ -n $remote ]] && is_newer "$VERSION" "$remote"; then
             install -m 755 "$tmp" "$INSTALLED"
             rm -f "$tmp"
-            echo "servermanager updated v$VERSION -> v$remote, restarting..."
-            exec "$INSTALLED" "$@"
+            echo "Updated v$VERSION -> v$remote, restarting..."
+            SM_UPDATED_FROM=$VERSION exec "$INSTALLED" "$@"
         fi
     fi
     rm -f "$tmp"
@@ -344,7 +347,12 @@ self_update() {
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
-    self_update "$@"
+    if [[ -n ${SM_UPDATED_FROM:-} ]]; then
+        msg "servermanager updated: v$SM_UPDATED_FROM -> v$VERSION"
+        unset SM_UPDATED_FROM
+    else
+        self_update "$@"
+    fi
     local choice
     while true; do
         choice=$(wt --menu "Choose an option:" 15 60 4 \

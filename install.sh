@@ -64,7 +64,9 @@ src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/servermanager"
 if [[ -n ${BASH_SOURCE[0]:-} && -f $src ]]; then
     install -m 755 "$src" /usr/local/bin/servermanager
 else
-    curl -fsSL "https://raw.githubusercontent.com/$REPO/main/servermanager" -o /tmp/servermanager.$$
+    # GitHub API serves the latest commit; raw.githubusercontent.com can be ~5 minutes stale.
+    curl -fsSL -H "Accept: application/vnd.github.raw" \
+        "https://api.github.com/repos/$REPO/contents/servermanager?ref=main" -o /tmp/servermanager.$$
     install -m 755 /tmp/servermanager.$$ /usr/local/bin/servermanager
     rm -f /tmp/servermanager.$$
 fi
