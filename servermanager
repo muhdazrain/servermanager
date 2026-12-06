@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.17.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.17.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1040,7 +1040,7 @@ crontab_manager() {
 }
 
 # --- Ask AI (OpenRouter) ---
-AI_CFG=/root/.servermanager.env   # OPENROUTER_API_KEY, OPENROUTER_MODEL, AI_SERVER_CONTEXT=on|off; mode 600
+AI_CFG=/root/.servermanager.env   # OPENROUTER_API_KEY, OPENROUTER_MODEL; mode 600
 AI_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash-1017
 
 # Value of KEY in the env file, without the quotes set_env may have added.
@@ -1051,7 +1051,7 @@ ai_get() {
 ai_set() { touch "$AI_CFG" && chmod 600 "$AI_CFG" && set_env "$AI_CFG" "$1" "$2"; }
 ai_model() { local m; m=$(ai_get OPENROUTER_MODEL); echo "${m:-$AI_MODEL_DEFAULT}"; }
 
-# Opt-in snapshot of this server, sent as part of the system prompt.
+# Snapshot of this server, sent only with a question that starts with /server-context.
 ai_context() {
     local conf log=/var/log/apache2/error.log
     [[ $OS == rhel ]] && log=/var/log/httpd/error_log
@@ -1071,16 +1071,21 @@ ai_context() {
 
 ai_chat() {
     command -v jq >/dev/null || { msg "jq is missing. Install it from Plugins / libraries > Essential tools."; return 0; }
-    local key model q hist='[]' sys payload hdr out
+    local key model q sent hist='[]' sys payload hdr out
     key=$(ai_get OPENROUTER_API_KEY)
     [[ -n $key ]] || { msg "Set the OpenRouter API key first."; return 0; }
     model=$(ai_model)
     sys="You are a server assistant for a Linux server running Apache, PHP and Laravel apps. The user reads you in a terminal: answer concisely in plain text, no markdown tables. You only advise; you cannot run commands."
-    if [[ $(ai_get AI_SERVER_CONTEXT) == on ]]; then sys+=$'\n\n'"$(ai_context 2>/dev/null || true)"; fi
     while true; do
-        q=$(wt --inputbox "Ask ($model). Cancel to leave the chat:" 8 "$W") || return 0
+        q=$(wt --inputbox "Ask ($model). Start with /server-context to send server info (OS, memory, disk, sites, Apache error log tail) with the question. Cancel to leave:" 10 "$W") || return 0
         [[ -n $q ]] || continue
-        hist=$(jq -c --arg q "$q" '. + [{role: "user", content: $q}]' <<<"$hist")
+        sent=$q
+        if [[ $q == "/server-context"* ]]; then
+            q=${q#/server-context}; q=${q# }
+            [[ -n $q ]] || { msg "Add your question after /server-context."; continue; }
+            sent="$q"$'\n\n'"$(ai_context 2>/dev/null || true)"
+        fi
+        hist=$(jq -c --arg q "$sent" '. + [{role: "user", content: $q}]' <<<"$hist")
         payload=$(jq -nc --arg m "$model" --arg s "$sys" --argjson h "$hist" '{model: $m, messages: ([{role: "system", content: $s}] + $h)}')
         hdr=$(mktemp)   # header file keeps the key out of the process list
         printf 'Authorization: Bearer %s\n' "$key" >"$hdr"
@@ -1097,15 +1102,25 @@ ai_chat() {
     done
 }
 
+# First-run form: API key, then model. Returns 1 if cancelled or the key is empty.
+ai_setup() {
+    local k m
+    k=$(wt --passwordbox "OpenRouter API key (stored in $AI_CFG, root only):" 8 "$W") || return 1
+    [[ -n $k ]] || return 1
+    m=$(wt --inputbox "OpenRouter model ID:" 8 "$W" "$(ai_model)") || return 1
+    ai_set OPENROUTER_API_KEY "$k"
+    ai_set OPENROUTER_MODEL "${m:-$AI_MODEL_DEFAULT}"
+}
+
 ai() {
     local choice k
+    [[ -n $(ai_get OPENROUTER_API_KEY) ]] || ai_setup || return 0
     while true; do
         k="not set"; [[ -n $(ai_get OPENROUTER_API_KEY) ]] && k="set"
-        choice=$(wt --menu "Ask AI (OpenRouter):" 14 "$W" 4 \
+        choice=$(wt --menu "Ask AI (OpenRouter):" 12 "$W" 3 \
             chat "Ask a question" \
             key "API key ($k)" \
-            model "Model: $(ai_model)" \
-            context "Server context: $([[ $(ai_get AI_SERVER_CONTEXT) == on ]] && echo on || echo off)") || return 0
+            model "Model: $(ai_model)") || return 0
         case $choice in
             chat) ai_chat ;;
             key)
@@ -1114,12 +1129,6 @@ ai() {
             model)
                 k=$(wt --inputbox "OpenRouter model ID:" 8 "$W" "$(ai_model)") || continue
                 ai_set OPENROUTER_MODEL "${k:-$AI_MODEL_DEFAULT}" ;;
-            context)
-                if [[ $(ai_get AI_SERVER_CONTEXT) == on ]]; then
-                    ai_set AI_SERVER_CONTEXT off
-                elif wt --defaultno --yesno "Send a server snapshot with every chat to OpenRouter?\n\nIncludes: OS, uptime, memory, disk, PHP and Apache status, enabled sites and docroots, and the last 30 lines of the Apache error log (may hold IPs and paths). No .env files or credentials." 16 "$W"; then
-                    ai_set AI_SERVER_CONTEXT on
-                fi ;;
         esac
     done
 }
