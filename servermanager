@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.7.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.8.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -349,39 +349,70 @@ self_update() {
     rm -f "$tmp"
 }
 
-# Enabled sites; a certbot <site>-le-ssl.conf is shown under its http site and disabled with it.
+AVAIL=/etc/apache2/sites-available
+ENABLED=/etc/apache2/sites-enabled
+
+# All vhost files in sites-available. A certbot <site>-le-ssl.conf is shown under its http site
+# and enabled, disabled or deleted together with it.
 sites() {
-    local items=() conf base name ssl
+    local items=() conf base name ssl state action
     while true; do
         items=()
-        for conf in /etc/apache2/sites-enabled/*.conf; do
+        for conf in "$AVAIL"/*.conf; do
             [[ -e $conf ]] || continue
             base=$(basename "$conf" .conf)
-            [[ $base == *-le-ssl && -e /etc/apache2/sites-enabled/${base%-le-ssl}.conf ]] && continue
+            [[ $base == *-le-ssl && -e $AVAIL/${base%-le-ssl}.conf ]] && continue
+            state="[disabled]"
+            [[ -e $ENABLED/$base.conf || -e $ENABLED/$base-le-ssl.conf ]] && state="[enabled] "
             name=$(vhost_names "$conf")
-            [[ -e /etc/apache2/sites-enabled/$base-le-ssl.conf ]] && name+="(+ SSL)"
-            items+=("$base" "${name:-no ServerName}")
+            [[ -e $AVAIL/$base-le-ssl.conf ]] && name+="(+ SSL)"
+            items+=("$base" "$state ${name:-no ServerName}")
         done
-        ((${#items[@]})) || { msg "No enabled sites."; return 0; }
-        base=$(wt --menu "Enabled sites. Pick one to disable:" 22 "$W" 14 "${items[@]}") || return 0
+        ((${#items[@]})) || { msg "No vhost files in $AVAIL."; return 0; }
+        base=$(wt --menu "Sites in $AVAIL:" 22 "$W" 14 "${items[@]}") || return 0
 
         ssl=""
-        [[ -e /etc/apache2/sites-enabled/$base-le-ssl.conf ]] && ssl=$base-le-ssl
-        wt --defaultno --yesno "Disable $base?
+        [[ -e $AVAIL/$base-le-ssl.conf ]] && ssl=$base-le-ssl
+        name="Domains: $(vhost_names "$AVAIL/$base.conf")
+Files:   $base.conf${ssl:+ and $ssl.conf}"
+        if [[ -e $ENABLED/$base.conf || ( -n $ssl && -e $ENABLED/$ssl.conf ) ]]; then
+            action=$(wt --menu "$base is enabled.\n\n$name" 14 "$W" 1 disable "Disable site") || continue
+        else
+            action=$(wt --menu "$base is disabled.\n\n$name" 15 "$W" 2 \
+                enable "Enable site" \
+                delete "Delete vhost file") || continue
+        fi
 
-Domains: $(vhost_names "/etc/apache2/sites-enabled/$base.conf")
-Configs: $base.conf${ssl:+ and $ssl.conf}
-
-The site stops being served. Files, folder and certificate stay; re-enable with:
-a2ensite $base${ssl:+ $ssl} && systemctl reload apache2" 16 "$W" || continue
-
-        trap on_error ERR
-        step "Disable $base"
-        a2dissite -q "$base" ${ssl:+"$ssl"}
-        apache2ctl configtest
-        systemctl reload apache2
-        trap - ERR
-        msg "Disabled $base${ssl:+ and $ssl}."
+        case $action in
+            disable)
+                wt --defaultno --yesno "Disable $base?\n\n$name\n\nThe site stops being served. Files, folder and certificate stay." 14 "$W" || continue
+                step "Disable $base"
+                for conf in "$base" $ssl; do
+                    [[ ! -e $ENABLED/$conf.conf ]] || a2dissite -q "$conf"
+                done
+                if apache2ctl configtest && systemctl reload apache2; then
+                    msg "Disabled $base."
+                else
+                    msg "Disabled $base, but Apache didn't reload. See the terminal output."
+                fi ;;
+            enable)
+                wt --yesno "Enable $base?\n\n$name" 12 "$W" || continue
+                step "Enable $base"
+                a2ensite -q "$base" ${ssl:+"$ssl"} || { msg "a2ensite failed. See the terminal output."; continue; }
+                # A vhost pointing at a missing folder or deleted certificate would break Apache: undo.
+                if ! apache2ctl configtest; then
+                    a2dissite -q "$base" ${ssl:+"$ssl"}
+                    msg "Apache config test failed with $base enabled, so it was disabled again. See the terminal output."
+                    continue
+                fi
+                systemctl reload apache2 || { msg "Apache didn't reload. See the terminal output."; continue; }
+                msg "Enabled $base." ;;
+            delete)
+                wt --defaultno --yesno "Delete the vhost file for $base?\n\n$name\n\nOnly the Apache config is deleted. The site folder and certificate stay. This can't be undone." 15 "$W" || continue
+                step "Delete $base"
+                rm -f "$AVAIL/$base.conf" ${ssl:+"$AVAIL/$ssl.conf"}
+                msg "Deleted $base.conf${ssl:+ and $ssl.conf}." ;;
+        esac
     done
 }
 
@@ -457,7 +488,7 @@ main() {
         choice=$(wt --menu "Choose an option:" 17 "$W" 6 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
-            3 "Enabled sites (disable)" \
+            3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             5 "SSH key for GitHub/Bitbucket" \
             6 "Exit") || exit 0

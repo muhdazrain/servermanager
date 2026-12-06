@@ -23,7 +23,7 @@ servermanager
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site** and answer the prompts.
 3. **Find site**: type part of a domain to list matching vhosts. Pick one to see its domains, vhost and SSL vhost files, certificate expiry, folder, app type and git repo, branch and last commit.
-4. **Enabled sites**: lists every enabled vhost (its certbot SSL vhost shown as "+ SSL"). Pick one and confirm to disable it, SSL vhost included. Files, folder and certificate stay; the confirmation shows the command to re-enable it.
+4. **Sites**: lists every vhost file in `/etc/apache2/sites-available` marked `[enabled]` or `[disabled]` (a certbot SSL vhost shows as "+ SSL" and goes along with its site). Enabled sites can be disabled. Disabled sites can be enabled (undone automatically if the Apache config test fails) or have their vhost file deleted. Each change asks for confirmation; the site folder and certificate are never touched.
 5. **SSL certificates** lists every certificate with its days left. **Add certificate for a site** picks an enabled site without a certificate and runs certbot for its domains (asks for confirmation first). Pick a certificate to renew it now or delete it; both ask for confirmation first. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
 
 Notes:
