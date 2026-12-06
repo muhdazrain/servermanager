@@ -54,7 +54,7 @@ $(cat "$KEY.pub")"
 }
 
 deploy() {
-    local repo branch domain dir type domains www_args=() alias_line="" docroot
+    local repo branch domain name folder dir type domains www_args=() alias_line="" docroot
     repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 70) || return 0
     [[ -n $repo ]] || { msg "Repo URL is required."; return 0; }
     branch=$(wt --inputbox "Branch:" 8 60 main) || return 0
@@ -62,8 +62,11 @@ deploy() {
     domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
     valid_domain "$domain" || { msg "Invalid domain: $domain"; return 0; }
     [[ ! -e /etc/apache2/sites-available/$domain.conf ]] || { msg "Vhost already exists: /etc/apache2/sites-available/$domain.conf"; return 0; }
-    dir=$(wt --inputbox "Install folder:" 8 70 "/var/www/html/$domain") || return 0
-    [[ $dir == /* ]] || { msg "Folder must be an absolute path."; return 0; }
+    name=$(basename "$repo" .git)
+    folder=$(wt --inputbox "Folder name in /var/www/html (leave empty for: $name):" 8 70) || return 0
+    folder=${folder:-$name}
+    [[ $folder =~ ^[A-Za-z0-9._-]+$ && $folder != . && $folder != .. ]] || { msg "Invalid folder name: $folder"; return 0; }
+    dir=/var/www/html/$folder
     [[ ! -e $dir ]] || { msg "Folder already exists: $dir"; return 0; }
     type=$(wt --menu "What kind of application is this?" 12 60 2 \
         laravel "Laravel application" \
