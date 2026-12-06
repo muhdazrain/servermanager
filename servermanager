@@ -18,8 +18,41 @@ valid_domain() {
     [[ $1 =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]]
 }
 
+# Set KEY=value in a .env file: replaces an existing (or commented "# KEY=") line, otherwise appends.
+# Values go through ENVIRON so awk doesn't process backslashes; quoted when they hold special chars.
+set_env() {
+    local file=$1 key=$2 val=$3 tmp
+    if [[ ! $val =~ ^[A-Za-z0-9_./:@-]*$ ]]; then
+        if [[ $val != *"'"* ]]; then
+            val="'$val'"
+        else
+            val=${val//\\/\\\\}
+            val="\"${val//\"/\\\"}\""
+        fi
+    fi
+    tmp=$(mktemp)
+    K=$key V=$val awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+        !done && $0 ~ "^#? *" k "=" { print k "=" v; done = 1; next }
+        { print }
+        END { if (!done) print k "=" v }' "$file" >"$tmp"
+    cat "$tmp" >"$file" && rm -f "$tmp"
+}
+
 selftest() {
-    local d
+    local d f
+    f=$(mktemp)
+    printf 'APP_URL=http://localhost\n# DB_HOST=127.0.0.1\nDB_PASSWORD=\n' >"$f"
+    set_env "$f" APP_URL https://example.com
+    set_env "$f" DB_HOST 127.0.0.1
+    set_env "$f" DB_PASSWORD 'p@ss w/rd&\1'
+    set_env "$f" APP_TIMEZONE Asia/Kuala_Lumpur
+    set_env "$f" DB_USERNAME "it's\"x"
+    [[ $(cat "$f") == "APP_URL=https://example.com
+DB_HOST=127.0.0.1
+DB_PASSWORD='p@ss w/rd&\1'
+APP_TIMEZONE=Asia/Kuala_Lumpur
+DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
+    rm -f "$f"
     for d in example.com example.com.my example.co.uk; do is_base_domain "$d" || { echo "FAIL: $d should be base"; exit 1; }; done
     for d in app.example.com app.example.com.my a.b.example.com; do ! is_base_domain "$d" || { echo "FAIL: $d should be subdomain"; exit 1; }; done
     for d in example.com app.example.com.my; do valid_domain "$d" || { echo "FAIL: $d should be valid"; exit 1; }; done
@@ -56,7 +89,7 @@ $(cat "$KEY.pub")"
 }
 
 deploy() {
-    local repo branch domain name folder dir type domains www_args=() alias_line="" docroot
+    local repo branch domain name folder dir type domains alias_line="" docroot
     repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 70) || return 0
     [[ -n $repo ]] || { msg "Repo URL is required."; return 0; }
     branch=$(wt --inputbox "Branch:" 8 60 main) || return 0
@@ -74,10 +107,24 @@ deploy() {
         laravel "Laravel application" \
         standalone "Plain PHP / HTML") || return 0
 
+    local db_name="" db_user="" db_pass="" db_host="" db_line=""
+    if [[ $type == laravel ]]; then
+        db_name=$(wt --inputbox "Database name (leave empty to skip database setup):" 8 70) || return 0
+        if [[ -n $db_name ]]; then
+            db_user=$(wt --inputbox "Database username:" 8 60) || return 0
+            db_pass=$(wt --passwordbox "Database password:" 8 60) || return 0
+            db_host=$(wt --inputbox "Database host:" 8 60 127.0.0.1) || return 0
+            db_line="
+Database: $db_name on $db_host (user $db_user)"
+        else
+            db_line="
+Database: skipped"
+        fi
+    fi
+
     domains=$domain
     if is_base_domain "$domain"; then
         domains="$domain, www.$domain"
-        www_args=(-d "www.$domain")
         alias_line="    ServerAlias www.$domain"
     fi
 
@@ -85,9 +132,9 @@ deploy() {
 Branch:  $branch
 Domain:  $domains
 Folder:  $dir
-Type:    $type
+Type:    $type$db_line
 
-Go ahead?" 14 76 || return 0
+Go ahead?" 15 76 || return 0
 
     trap on_error ERR
 
@@ -106,6 +153,15 @@ Go ahead?" 14 76 || return 0
         }
         step "Laravel setup"
         [[ -f $dir/.env ]] || cp "$dir/.env.example" "$dir/.env"
+        set_env "$dir/.env" APP_URL "http://$domain"
+        set_env "$dir/.env" APP_TIMEZONE Asia/Kuala_Lumpur
+        if [[ -n $db_name ]]; then
+            set_env "$dir/.env" DB_CONNECTION mysql
+            set_env "$dir/.env" DB_HOST "$db_host"
+            set_env "$dir/.env" DB_DATABASE "$db_name"
+            set_env "$dir/.env" DB_USERNAME "$db_user"
+            set_env "$dir/.env" DB_PASSWORD "$db_pass"
+        fi
         php "$dir/artisan" key:generate --force
         php "$dir/artisan" storage:link
     fi
@@ -139,21 +195,60 @@ EOF
     apache2ctl configtest
     systemctl reload apache2
 
-    local url="http://$domain" certcmd="certbot --apache -d $domain ${www_args[*]:-}"
-    if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 60; then
-        step "certbot"
-        certbot --apache -d "$domain" "${www_args[@]}"
-        url="https://$domain"
-    else
-        echo "Run later: $certcmd"
-    fi
     trap - ERR
+    local url="http://$domain" ssl_note="SSL: skipped"
+    if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 60; then
+        if issue_cert "/etc/apache2/sites-available/$domain.conf"; then
+            url="https://$domain" ssl_note="SSL: installed"
+        else
+            ssl_note="SSL: certbot failed (see terminal output)"
+        fi
+    fi
+    [[ $url == https* ]] || ssl_note+="
+Add it later: SSL certificates > Add certificate"
 
     msg "Done.
 
 URL:     $url
 Folder:  $dir
-Type:    $type$([[ $url == https* ]] || printf '\n\nSSL later:\n%s' "$certcmd")"
+Type:    $type
+$ssl_note"
+}
+
+# Run certbot for every ServerName/ServerAlias in an Apache vhost file.
+# Laravel sites (DocumentRoot .../public with a .env) get APP_URL switched to https.
+issue_cert() {
+    local conf=$1 names=() n args=() docroot
+    while read -r n; do
+        valid_domain "$n" && names+=("$n") && args+=(-d "$n")
+    done < <(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) print $i }' "$conf")
+    ((${#names[@]})) || { echo "No domains found in $conf"; return 1; }
+    step "certbot ${names[*]}"
+    certbot --apache "${args[@]}" || return 1
+    docroot=$(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")
+    if [[ $docroot == */public && -f ${docroot%/public}/.env ]]; then
+        set_env "${docroot%/public}/.env" APP_URL "https://${names[0]}"
+    fi
+}
+
+add_cert() {
+    local items=() conf name
+    for conf in /etc/apache2/sites-enabled/*.conf; do
+        [[ $conf == *-le-ssl.conf ]] && continue
+        name=$(awk '$1 == "ServerName" { print $2; exit }' "$conf")
+        [[ -n $name && ! -d $LIVE/$name ]] || continue
+        items+=("$(basename "$conf")" "$name")
+    done
+    ((${#items[@]})) || { msg "Every enabled site already has a certificate."; return 0; }
+    conf=$(wt --menu "Add SSL certificate for which site?" 20 70 10 "${items[@]}") || return 0
+    conf=/etc/apache2/sites-enabled/$conf
+    name=$(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$conf")
+    wt --yesno "Issue an SSL certificate for:\n$name\n\nDNS must already point to this server. Continue?" 12 70 || return 0
+    if issue_cert "$conf"; then
+        msg "SSL certificate installed for:\n$name"
+    else
+        msg "certbot failed. Check the terminal output above (often DNS not pointing here yet)."
+    fi
 }
 
 LIVE=/etc/letsencrypt/live
@@ -167,14 +262,14 @@ cert_days_left() {
 certs() {
     local items=() d name action domains ssl_confs conf
     while true; do
-        items=()
+        items=(+add "Add certificate for a site")
         for d in "$LIVE"/*/; do
             [[ -f $d/cert.pem ]] || continue
             name=$(basename "$d")
             items+=("$name" "expires in $(cert_days_left "$name") days")
         done
-        ((${#items[@]})) || { msg "No SSL certificates found in $LIVE."; return 0; }
         name=$(wt --menu "SSL certificates:" 20 70 10 "${items[@]}") || return 0
+        [[ $name == +add ]] && { add_cert; continue; }
 
         domains=$(openssl x509 -noout -ext subjectAltName -in "$LIVE/$name/cert.pem" | grep -o 'DNS:[^,]*' | cut -d: -f2 | tr '\n' ' ')
         action=$(wt --menu "Certificate: $name\nDomains: $domains\nExpires in $(cert_days_left "$name") days" 14 70 2 \

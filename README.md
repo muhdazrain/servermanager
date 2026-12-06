@@ -22,10 +22,11 @@ servermanager
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site** and answer the prompts.
-3. **SSL certificates** lists every certificate with its days left. Pick one to renew it now or delete it; both ask for confirmation first. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
+3. **SSL certificates** lists every certificate with its days left. **Add certificate for a site** picks an enabled site without a certificate and runs certbot for its domains (asks for confirmation first). Pick a certificate to renew it now or delete it; both ask for confirmation first. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
 
 Notes:
 - `www.` is added automatically for base domains (`example.com`, `example.com.my`) and not for subdomains (`app.example.com`).
+- Laravel `.env` gets `APP_URL` (https once certbot succeeds), `APP_TIMEZONE=Asia/Kuala_Lumpur` and, unless you leave the database name empty, `DB_CONNECTION=mysql` with the host, name, username and password you enter.
 - Migrations are not run. Run them yourself after checking `.env`.
 - Point DNS at the server before saying yes to certbot.
 
@@ -34,7 +35,7 @@ Notes:
 - **"Failed at step: ..."**: read the terminal output above the box. Delete the half-made folder before trying again: `sudo rm -rf /var/www/html/<folder>`
 - **Clone fails with "Permission denied (publickey)"**: the server's SSH key isn't added to GitHub/Bitbucket yet.
 - **"Vhost already exists"**: that domain is already set up in `/etc/apache2/sites-available/`.
-- **certbot skipped or failed**: once DNS is ready, run the command shown at the end, for example `sudo certbot --apache -d example.com -d www.example.com`.
+- **certbot skipped or failed**: the site still works over http. Once DNS is ready, use **SSL certificates > Add certificate for a site**.
 - **PDF (Browsershot) can't find Chrome**: it only works when PHP runs as www-data (web requests, queue workers as www-data). For other users, use `->setChromePath()`.
 
 ## Check
