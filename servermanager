@@ -95,7 +95,10 @@ Go ahead?" 14 76 || return 0
         docroot=$dir/public
         export COMPOSER_ALLOW_SUPERUSER=1
         step "composer install"
-        composer install --no-dev --optimize-autoloader --no-interaction --working-dir="$dir"
+        composer install --no-dev --optimize-autoloader --no-interaction --working-dir="$dir" || {
+            step "composer install failed, retrying with --ignore-platform-reqs"
+            composer install --no-dev --optimize-autoloader --no-interaction --ignore-platform-reqs --working-dir="$dir"
+        }
         step "Laravel setup"
         [[ -f $dir/.env ]] || cp "$dir/.env.example" "$dir/.env"
         php "$dir/artisan" key:generate --force
