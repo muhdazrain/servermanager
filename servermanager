@@ -2,7 +2,8 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-TITLE="Server Manager"
+VERSION="1.0.0"  # bump on every release and tag the commit vX.Y.Z
+TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
 KEY=/root/.ssh/id_ed25519
@@ -57,6 +58,9 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     for d in app.example.com app.example.com.my a.b.example.com; do ! is_base_domain "$d" || { echo "FAIL: $d should be subdomain"; exit 1; }; done
     for d in example.com app.example.com.my; do valid_domain "$d" || { echo "FAIL: $d should be valid"; exit 1; }; done
     for d in 'x.com;rm' 'Example.com' 'nodot' 'a b.com'; do ! valid_domain "$d" || { echo "FAIL: $d should be invalid"; exit 1; }; done
+    if ! { is_newer 1.0.0 1.0.1 && is_newer 1.9.0 1.10.0 && ! is_newer 1.0.0 1.0.0 && ! is_newer 1.2.0 1.1.9; }; then
+        echo "FAIL: is_newer"; exit 1
+    fi
     echo "selftest OK"
 }
 
@@ -305,17 +309,24 @@ certs() {
 
 # Compare the installed script with the latest on GitHub; replace and restart if it differs.
 # Offline, a private repo, or a broken download just skips the update.
+# True when version $2 is newer than $1 (X.Y.Z).
+is_newer() {
+    [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | tail -1) == "$2" ]]
+}
+
 self_update() {
     [[ $0 == "$INSTALLED" ]] || return 0
-    local tmp
+    local tmp remote
     tmp=$(mktemp)
     if curl -fsS --max-time 5 "https://raw.githubusercontent.com/$REPO/main/servermanager" -o "$tmp" 2>/dev/null \
-        && [[ $(head -1 "$tmp") == '#!/usr/bin/env bash' ]] && bash -n "$tmp" \
-        && ! cmp -s "$tmp" "$INSTALLED"; then
-        install -m 755 "$tmp" "$INSTALLED"
-        rm -f "$tmp"
-        echo "servermanager updated to the latest version, restarting..."
-        exec "$INSTALLED" "$@"
+        && [[ $(head -1 "$tmp") == '#!/usr/bin/env bash' ]] && bash -n "$tmp"; then
+        remote=$(sed -n 's/^VERSION="\([0-9.]*\)".*/\1/p' "$tmp" | head -1)
+        if [[ -n $remote ]] && is_newer "$VERSION" "$remote"; then
+            install -m 755 "$tmp" "$INSTALLED"
+            rm -f "$tmp"
+            echo "servermanager updated v$VERSION -> v$remote, restarting..."
+            exec "$INSTALLED" "$@"
+        fi
     fi
     rm -f "$tmp"
 }

@@ -12,7 +12,7 @@ This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer
 
 PDF (spatie/laravel-pdf, Browsershot): Puppeteer is installed globally and Chrome is installed in www-data's home (`/var/www/.cache/puppeteer`), so PDFs work from web requests and from queue workers running as www-data, with no app config. Code running as another user (root, your SSH user) needs `->setChromePath()`.
 
-servermanager updates itself: each time it starts, it compares itself with the latest version on GitHub and, if they differ, replaces itself and restarts. If it can't reach GitHub, it starts the installed version. New dependencies still need the install command above.
+servermanager updates itself: each time it starts, it reads `VERSION` from the latest script on GitHub and, if that version is newer than the installed one (shown in the title bar), replaces itself and restarts. If it can't reach GitHub, it starts the installed version. New dependencies still need the install command above.
 
 ## Use
 
@@ -37,6 +37,13 @@ Notes:
 - **"Vhost already exists"**: that domain is already set up in `/etc/apache2/sites-available/`.
 - **certbot skipped or failed**: the site still works over http. Once DNS is ready, use **SSL certificates > Add certificate for a site**.
 - **PDF (Browsershot) can't find Chrome**: it only works when PHP runs as www-data (web requests, queue workers as www-data). For other users, use `->setChromePath()`.
+
+## Releasing
+
+Servers only update when `VERSION` goes up, so every change needs:
+
+1. Bump `VERSION="X.Y.Z"` at the top of `servermanager`.
+2. Commit, then tag the commit: `git tag vX.Y.Z && git push --follow-tags`.
 
 ## Check
 
