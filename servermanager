@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.6.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.7.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -349,6 +349,42 @@ self_update() {
     rm -f "$tmp"
 }
 
+# Enabled sites; a certbot <site>-le-ssl.conf is shown under its http site and disabled with it.
+sites() {
+    local items=() conf base name ssl
+    while true; do
+        items=()
+        for conf in /etc/apache2/sites-enabled/*.conf; do
+            [[ -e $conf ]] || continue
+            base=$(basename "$conf" .conf)
+            [[ $base == *-le-ssl && -e /etc/apache2/sites-enabled/${base%-le-ssl}.conf ]] && continue
+            name=$(vhost_names "$conf")
+            [[ -e /etc/apache2/sites-enabled/$base-le-ssl.conf ]] && name+="(+ SSL)"
+            items+=("$base" "${name:-no ServerName}")
+        done
+        ((${#items[@]})) || { msg "No enabled sites."; return 0; }
+        base=$(wt --menu "Enabled sites. Pick one to disable:" 22 "$W" 14 "${items[@]}") || return 0
+
+        ssl=""
+        [[ -e /etc/apache2/sites-enabled/$base-le-ssl.conf ]] && ssl=$base-le-ssl
+        wt --defaultno --yesno "Disable $base?
+
+Domains: $(vhost_names "/etc/apache2/sites-enabled/$base.conf")
+Configs: $base.conf${ssl:+ and $ssl.conf}
+
+The site stops being served. Files, folder and certificate stay; re-enable with:
+a2ensite $base${ssl:+ $ssl} && systemctl reload apache2" 16 "$W" || continue
+
+        trap on_error ERR
+        step "Disable $base"
+        a2dissite -q "$base" ${ssl:+"$ssl"}
+        apache2ctl configtest
+        systemctl reload apache2
+        trap - ERR
+        msg "Disabled $base${ssl:+ and $ssl}."
+    done
+}
+
 vhost_names() {
     awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$1"
 }
@@ -418,18 +454,20 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 16 "$W" 5 \
+        choice=$(wt --menu "Choose an option:" 17 "$W" 6 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
-            3 "SSL certificates" \
-            4 "SSH key for GitHub/Bitbucket" \
-            5 "Exit") || exit 0
+            3 "Enabled sites (disable)" \
+            4 "SSL certificates" \
+            5 "SSH key for GitHub/Bitbucket" \
+            6 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
-            3) certs ;;
-            4) ssh_key ;;
-            5) exit 0 ;;
+            3) sites ;;
+            4) certs ;;
+            5) ssh_key ;;
+            6) exit 0 ;;
         esac
     done
 }
