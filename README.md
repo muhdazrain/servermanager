@@ -1,6 +1,6 @@
 # servermanager
 
-A terminal UI for Ubuntu/Debian Apache servers: clone a repo from GitHub or Bitbucket, create the Apache vhost, get SSL with certbot, and for Laravel apps run `composer install`, copy `.env`, generate the app key and link storage.
+A terminal UI for Apache servers on Ubuntu/Debian and AlmaLinux/Rocky/RHEL 8+: clone a repo from GitHub or Bitbucket, create the Apache vhost, get SSL with certbot, and for Laravel apps run `composer install`, copy `.env`, generate the app key and link storage.
 
 ## Install or update
 
@@ -8,7 +8,9 @@ A terminal UI for Ubuntu/Debian Apache servers: clone a repo from GitHub or Bitb
 curl -fsSL https://raw.githubusercontent.com/muhdazrain/servermanager/main/install.sh | sudo bash
 ```
 
-This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer, Node, Puppeteer and Chrome) and puts `servermanager` in `/usr/local/bin`.
+This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer) and puts `servermanager` in `/usr/local/bin`. It then asks whether to set up Browsershot for PDFs (Node.js 22, Puppeteer and Chrome); Node older than 20 is upgraded, since Puppeteer needs 20+.
+
+On AlmaLinux/RHEL it uses dnf: certbot comes from EPEL, PHP 8.2 from the dnf module with php-fpm, composer from getcomposer.org (checksum verified). It also starts httpd, opens http/https in firewalld if it runs, and turns on the SELinux booleans `httpd_can_network_connect` and `httpd_can_network_connect_db`.
 
 PDF (spatie/laravel-pdf, Browsershot): Puppeteer is installed globally and Chrome is installed in www-data's home (`/var/www/.cache/puppeteer`), so PDFs work from web requests and from queue workers running as www-data, with no app config. Code running as another user (root, your SSH user) needs `->setChromePath()`.
 
@@ -25,7 +27,13 @@ servermanager
 3. **Find site**: type part of a domain to list matching vhosts. Pick one to see its domains, vhost and SSL vhost files, certificate expiry, folder, app type and git repo, branch and last commit.
 4. **Sites**: lists every vhost file in `/etc/apache2/sites-available` marked `[enabled]` or `[disabled]` (a certbot SSL vhost shows as "+ SSL" and goes along with its site). Enabled sites can be disabled. Disabled sites can be enabled (undone automatically if the Apache config test fails) or have their vhost file deleted. Each change asks for confirmation; the site folder and certificate are never touched.
 5. **SSL certificates** lists every certificate with its days left. **Add certificate for a site** picks an enabled site without a certificate and runs certbot for its domains (asks for confirmation first). Pick a certificate to force-renew it now or delete it; both ask for confirmation first. A certificate issued another way (for example Cloudflare DNS) is re-issued with Apache HTTP validation, which its future renewals then use too. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
-6. **PHP settings**: shows and edits `upload_max_filesize`, `post_max_size`, `memory_limit` and `max_execution_time` in Apache's php.ini (`/etc/php/<version>/apache2/php.ini`, not the CLI one), then reloads Apache. The first edit keeps a copy of the original as `php.ini.servermanager.bak`.
+6. **PHP settings**: shows and edits `upload_max_filesize`, `post_max_size`, `memory_limit` and `max_execution_time` in Apache's php.ini (Debian: `/etc/php/<version>/apache2/php.ini`, not the CLI one; RHEL: `/etc/php.ini`), then reloads Apache. The first edit keeps a copy of the original as `php.ini.servermanager.bak`.
+
+AlmaLinux/RHEL differences:
+- Vhosts live in `/etc/httpd/conf.d/`. A disabled site is renamed to `<site>.conf.disabled`.
+- The web user is `apache`. With SELinux on, Laravel's `storage` and `bootstrap/cache` get the `httpd_sys_rw_content_t` label.
+- PHP settings edit `/etc/php.ini` and restart php-fpm.
+- Only vhost files with a `ServerName` are listed, on both systems (system files like `ssl.conf` are hidden).
 
 Notes:
 - `www.` is added automatically for base domains (`example.com`, `example.com.my`) and not for subdomains (`app.example.com`).

@@ -2,12 +2,27 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.10.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.11.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
 KEY=/root/.ssh/id_ed25519
 STEP=""
+# composer and other tools live in /usr/local/bin, which sudo's secure_path drops on RHEL.
+PATH=/usr/local/sbin:/usr/local/bin:$PATH
+
+# Debian/Ubuntu: apache2, sites-available + a2ensite. RHEL family (AlmaLinux, Rocky): httpd, vhosts in
+# conf.d, where a disabled site is renamed to <site>.conf.disabled.
+if [[ -d /etc/apache2 ]] || command -v apt-get >/dev/null; then
+    OS=debian WEB_USER=www-data HTTPD=apache2 APACHECTL=apache2ctl
+    AVAIL=/etc/apache2/sites-available ENABLED=/etc/apache2/sites-enabled
+    # shellcheck disable=SC2016 # written literally into the vhost; Apache expands it
+    LOGDIR='${APACHE_LOG_DIR}'
+else
+    OS=rhel WEB_USER=apache HTTPD=httpd APACHECTL=apachectl
+    AVAIL=/etc/httpd/conf.d ENABLED=/etc/httpd/conf.d
+    LOGDIR=/var/log/httpd
+fi
 
 # Base domain = example.com or example.com.my style; everything else is a subdomain.
 # shortcut: second-level list covers common ccTLD patterns, extend it if a base domain is treated as a subdomain.
@@ -105,6 +120,63 @@ Check the terminal output above. Nothing after this step was run."
     exit 1
 }
 
+vhost_names() {
+    awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$1"
+}
+
+# Vhost file of a site (base name without .conf), enabled or disabled.
+site_conf() {
+    if [[ $OS == rhel && ! -e $AVAIL/$1.conf && -e $AVAIL/$1.conf.disabled ]]; then
+        echo "$AVAIL/$1.conf.disabled"
+    else
+        echo "$AVAIL/$1.conf"
+    fi
+}
+
+site_exists() { [[ -e $AVAIL/$1.conf || -e $AVAIL/$1.conf.disabled ]]; }
+site_enabled() { [[ -e $ENABLED/$1.conf ]]; }
+
+site_enable() {
+    if [[ $OS == debian ]]; then a2ensite -q "$1"; else mv "$AVAIL/$1.conf.disabled" "$AVAIL/$1.conf"; fi
+}
+
+site_disable() {
+    if [[ $OS == debian ]]; then a2dissite -q "$1"; else mv "$AVAIL/$1.conf" "$AVAIL/$1.conf.disabled"; fi
+}
+
+# Base names of every vhost file that has a ServerName (skips system files like ssl.conf on RHEL).
+site_bases() {
+    local f
+    for f in "$AVAIL"/*.conf "$AVAIL"/*.conf.disabled; do
+        [[ -e $f && -n $(vhost_names "$f") ]] || continue
+        f=$(basename "$f"); echo "${f%%.conf*}"
+    done | sort -u
+}
+
+# Enabled vhost files.
+enabled_confs() {
+    local f
+    for f in "$ENABLED"/*.conf; do [[ -e $f ]] && echo "$f"; done
+    return 0
+}
+
+apache_reload() { "$APACHECTL" configtest && systemctl reload "$HTTPD"; }
+
+# Let Apache write to Laravel's storage and cache under SELinux (RHEL); persistent rule when semanage exists.
+selinux_rw() {
+    command -v selinuxenabled >/dev/null && selinuxenabled || return 0
+    local p
+    for p in "$@"; do
+        if command -v semanage >/dev/null; then
+            semanage fcontext -a -t httpd_sys_rw_content_t "$p(/.*)?" 2>/dev/null \
+                || semanage fcontext -m -t httpd_sys_rw_content_t "$p(/.*)?"
+            restorecon -R "$p"
+        else
+            chcon -R -t httpd_sys_rw_content_t "$p"
+        fi
+    done
+}
+
 ssh_key() {
     if [[ ! -f $KEY ]]; then
         mkdir -p /root/.ssh && chmod 700 /root/.ssh
@@ -129,7 +201,7 @@ deploy() {
     domain=$(wt --inputbox "Domain (example.com or app.example.com):" 8 "$W") || return 0
     domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
     valid_domain "$domain" || { msg "Invalid domain: $domain"; return 0; }
-    [[ ! -e /etc/apache2/sites-available/$domain.conf ]] || { msg "Vhost already exists: /etc/apache2/sites-available/$domain.conf"; return 0; }
+    ! site_exists "$domain" || { msg "Vhost already exists: $(site_conf "$domain")"; return 0; }
     name=$(basename "$repo" .git)
     folder=$(wt --inputbox "Folder name in /var/www/html (leave empty for: $name):" 8 "$W") || return 0
     folder=${folder:-$name}
@@ -212,13 +284,14 @@ Go ahead?" 15 "$W" || return 0
     step "Set ownership"
     chown -R "${SUDO_USER:-root}": "$dir"
     if [[ $type == laravel ]]; then
-        chgrp -R www-data "$dir/storage" "$dir/bootstrap/cache"
+        chgrp -R "$WEB_USER" "$dir/storage" "$dir/bootstrap/cache"
         chmod -R g+w "$dir/storage" "$dir/bootstrap/cache"
+        selinux_rw "$dir/storage" "$dir/bootstrap/cache"
         if wt --yesno "Edit .env now?" 8 "$W"; then "${EDITOR:-nano}" "$dir/.env"; fi
     fi
 
     step "Apache vhost"
-    cat >"/etc/apache2/sites-available/$domain.conf" <<EOF
+    cat >"$AVAIL/$domain.conf" <<EOF
 <VirtualHost *:80>
     ServerName $domain
 $alias_line
@@ -229,19 +302,21 @@ $alias_line
         Require all granted
     </Directory>
 
-    ErrorLog \${APACHE_LOG_DIR}/$domain-error.log
-    CustomLog \${APACHE_LOG_DIR}/$domain-access.log combined
+    ErrorLog $LOGDIR/$domain-error.log
+    CustomLog $LOGDIR/$domain-access.log combined
 </VirtualHost>
 EOF
-    a2enmod -q rewrite
-    a2ensite -q "$domain"
-    apache2ctl configtest
-    systemctl reload apache2
+    if [[ $OS == debian ]]; then
+        a2enmod -q rewrite
+        a2ensite -q "$domain"
+    fi
+    "$APACHECTL" configtest
+    systemctl reload "$HTTPD"
 
     trap - ERR
     local url="http://$domain" ssl_note="SSL: skipped"
     if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 "$W"; then
-        if issue_cert "/etc/apache2/sites-available/$domain.conf"; then
+        if issue_cert "$AVAIL/$domain.conf"; then
             url="https://$domain" ssl_note="SSL: installed"
         else
             ssl_note="SSL: certbot failed (see terminal output)"
@@ -276,15 +351,15 @@ issue_cert() {
 
 add_cert() {
     local items=() conf name
-    for conf in /etc/apache2/sites-enabled/*.conf; do
+    while read -r conf; do
         [[ $conf == *-le-ssl.conf ]] && continue
         name=$(awk '$1 == "ServerName" { print $2; exit }' "$conf")
         [[ -n $name && ! -d $LIVE/$name ]] || continue
         items+=("$(basename "$conf")" "$name")
-    done
+    done < <(enabled_confs)
     ((${#items[@]})) || { msg "Every enabled site already has a certificate."; return 0; }
     conf=$(wt --menu "Add SSL certificate for which site?" 22 "$W" 14 "${items[@]}") || return 0
-    conf=/etc/apache2/sites-enabled/$conf
+    conf=$ENABLED/$conf
     name=$(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$conf")
     wt --yesno "Issue an SSL certificate for:\n$name\n\nDNS must already point to this server. Continue?" 12 "$W" || return 0
     if issue_cert "$conf"; then
@@ -322,7 +397,7 @@ $domains" 14 "$W" || return 0
         step "Renew $name"
         certbot renew --cert-name "$name" --force-renewal || { msg "certbot failed. See the terminal output."; return 0; }
     fi
-    systemctl reload apache2 || true
+    systemctl reload "$HTTPD" || true
     msg "Renewed $name. Expires in $(cert_days_left "$name") days."
 }
 
@@ -350,18 +425,18 @@ certs() {
 
         trap on_error ERR
         # Apache won't start while an enabled vhost points at deleted cert files, so disable those first.
-        ssl_confs=$(grep -lF "$LIVE/$name/" /etc/apache2/sites-enabled/* 2>/dev/null || true)
+        ssl_confs=$(enabled_confs | xargs -r grep -lF "$LIVE/$name/" 2>/dev/null || true)
         wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 "$W" || { trap - ERR; continue; }
         step "Delete $name"
         for conf in $ssl_confs; do
-            a2dissite -q "$(basename "$conf" .conf)"
+            site_disable "$(basename "$conf" .conf)"
             # Remove the redirect certbot added to the matching http vhost (<site>.conf for <site>-le-ssl.conf).
-            conf=/etc/apache2/sites-available/$(basename "$conf" -le-ssl.conf).conf
+            conf=$(site_conf "$(basename "$conf" -le-ssl.conf)")
             [[ ! -f $conf ]] || sed -i '/RewriteCond %{SERVER_NAME} =/d; /RewriteRule \^ https:\/\/%{SERVER_NAME}/d' "$conf"
         done
         certbot delete --cert-name "$name" --non-interactive
-        apache2ctl configtest
-        systemctl reload apache2
+        "$APACHECTL" configtest
+        systemctl reload "$HTTPD"
         msg "Deleted $name. The site now serves http only."
         trap - ERR
     done
@@ -394,9 +469,11 @@ self_update() {
     rm -f "$tmp"
 }
 
-# php.ini used by Apache's mod_php (not the CLI one): from the enabled php module, else the newest installed.
+# php.ini PHP uses under Apache. Debian: mod_php's (not the CLI one), from the enabled php module, else the
+# newest installed. RHEL: /etc/php.ini, shared by CLI and php-fpm.
 php_ini() {
     local load v
+    [[ $OS == rhel ]] && { [[ -f /etc/php.ini ]] && echo /etc/php.ini; return 0; }
     for load in /etc/apache2/mods-enabled/php*.load; do
         [[ -e $load ]] || continue
         v=$(basename "$load" .load); v=${v#php}
@@ -408,7 +485,7 @@ php_ini() {
 php_settings() {
     local ini key items val pattern hint
     ini=$(php_ini)
-    [[ -n $ini ]] || { msg "No Apache php.ini found in /etc/php/*/apache2/."; return 0; }
+    [[ -n $ini ]] || { msg "No php.ini for Apache found (Debian: /etc/php/*/apache2/php.ini, RHEL: /etc/php.ini)."; return 0; }
     while true; do
         items=()
         for key in upload_max_filesize post_max_size memory_limit max_execution_time; do
@@ -427,7 +504,9 @@ php_settings() {
         [[ -f $ini.servermanager.bak ]] || cp "$ini" "$ini.servermanager.bak"
         set_ini "$ini" "$key" "$val"
         step "Reload Apache"
-        if apache2ctl configtest && systemctl reload apache2; then
+        # php-fpm (RHEL default) reads php.ini only at start.
+        if systemctl is-active --quiet php-fpm; then systemctl restart php-fpm || true; fi
+        if apache_reload; then
             msg "$key = $val\n\nApache reloaded."
         else
             msg "$key = $val saved, but Apache didn't reload. See the terminal output."
@@ -435,33 +514,28 @@ php_settings() {
     done
 }
 
-AVAIL=/etc/apache2/sites-available
-ENABLED=/etc/apache2/sites-enabled
-
-# All vhost files in sites-available. A certbot <site>-le-ssl.conf is shown under its http site
+# All vhost files ($AVAIL). A certbot <site>-le-ssl.conf is shown under its http site
 # and enabled, disabled or deleted together with it.
 sites() {
     local items=() conf base name ssl state action
     while true; do
         items=()
-        for conf in "$AVAIL"/*.conf; do
-            [[ -e $conf ]] || continue
-            base=$(basename "$conf" .conf)
-            [[ $base == *-le-ssl && -e $AVAIL/${base%-le-ssl}.conf ]] && continue
+        while read -r base; do
+            [[ $base == *-le-ssl ]] && site_exists "${base%-le-ssl}" && continue
             state="[disabled]"
-            [[ -e $ENABLED/$base.conf || -e $ENABLED/$base-le-ssl.conf ]] && state="[enabled] "
-            name=$(vhost_names "$conf")
-            [[ -e $AVAIL/$base-le-ssl.conf ]] && name+="(+ SSL)"
+            site_enabled "$base" || site_enabled "$base-le-ssl" && state="[enabled] "
+            name=$(vhost_names "$(site_conf "$base")")
+            site_exists "$base-le-ssl" && name+="(+ SSL)"
             items+=("$base" "$state ${name:-no ServerName}")
-        done
+        done < <(site_bases)
         ((${#items[@]})) || { msg "No vhost files in $AVAIL."; return 0; }
         base=$(wt --menu "Sites in $AVAIL:" 22 "$W" 14 "${items[@]}") || return 0
 
         ssl=""
-        [[ -e $AVAIL/$base-le-ssl.conf ]] && ssl=$base-le-ssl
-        name="Domains: $(vhost_names "$AVAIL/$base.conf")
-Files:   $base.conf${ssl:+ and $ssl.conf}"
-        if [[ -e $ENABLED/$base.conf || ( -n $ssl && -e $ENABLED/$ssl.conf ) ]]; then
+        site_exists "$base-le-ssl" && ssl=$base-le-ssl
+        name="Domains: $(vhost_names "$(site_conf "$base")")
+Files:   $(site_conf "$base")${ssl:+ and $(site_conf "$ssl")}"
+        if site_enabled "$base" || { [[ -n $ssl ]] && site_enabled "$ssl"; }; then
             action=$(wt --menu "$base is enabled.\n\n$name" 14 "$W" 1 disable "Disable site") || continue
         else
             action=$(wt --menu "$base is disabled.\n\n$name" 15 "$W" 2 \
@@ -474,9 +548,9 @@ Files:   $base.conf${ssl:+ and $ssl.conf}"
                 wt --defaultno --yesno "Disable $base?\n\n$name\n\nThe site stops being served. Files, folder and certificate stay." 14 "$W" || continue
                 step "Disable $base"
                 for conf in "$base" $ssl; do
-                    [[ ! -e $ENABLED/$conf.conf ]] || a2dissite -q "$conf"
+                    ! site_enabled "$conf" || site_disable "$conf"
                 done
-                if apache2ctl configtest && systemctl reload apache2; then
+                if apache_reload; then
                     msg "Disabled $base."
                 else
                     msg "Disabled $base, but Apache didn't reload. See the terminal output."
@@ -484,26 +558,24 @@ Files:   $base.conf${ssl:+ and $ssl.conf}"
             enable)
                 wt --yesno "Enable $base?\n\n$name" 12 "$W" || continue
                 step "Enable $base"
-                a2ensite -q "$base" ${ssl:+"$ssl"} || { msg "a2ensite failed. See the terminal output."; continue; }
+                for conf in "$base" $ssl; do
+                    site_enabled "$conf" || site_enable "$conf" || { msg "Enabling $conf failed. See the terminal output."; continue 2; }
+                done
                 # A vhost pointing at a missing folder or deleted certificate would break Apache: undo.
-                if ! apache2ctl configtest; then
-                    a2dissite -q "$base" ${ssl:+"$ssl"}
+                if ! "$APACHECTL" configtest; then
+                    for conf in "$base" $ssl; do site_disable "$conf"; done
                     msg "Apache config test failed with $base enabled, so it was disabled again. See the terminal output."
                     continue
                 fi
-                systemctl reload apache2 || { msg "Apache didn't reload. See the terminal output."; continue; }
+                systemctl reload "$HTTPD" || { msg "Apache didn't reload. See the terminal output."; continue; }
                 msg "Enabled $base." ;;
             delete)
                 wt --defaultno --yesno "Delete the vhost file for $base?\n\n$name\n\nOnly the Apache config is deleted. The site folder and certificate stay. This can't be undone." 15 "$W" || continue
                 step "Delete $base"
-                rm -f "$AVAIL/$base.conf" ${ssl:+"$AVAIL/$ssl.conf"}
-                msg "Deleted $base.conf${ssl:+ and $ssl.conf}." ;;
+                rm -f "$(site_conf "$base")" ${ssl:+"$(site_conf "$ssl")"}
+                msg "Deleted $base${ssl:+ and $ssl}." ;;
         esac
     done
-}
-
-vhost_names() {
-    awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$1"
 }
 
 find_site() {
@@ -511,21 +583,21 @@ find_site() {
     q=$(wt --inputbox "Search domain or subdomain (part of the name is enough):" 8 "$W") || return 0
     q=$(printf '%s' "$q" | tr '[:upper:]' '[:lower:]')
     [[ -n $q ]] || return 0
-    for conf in /etc/apache2/sites-available/*.conf; do
-        [[ $conf == *-le-ssl.conf ]] && continue
-        names=$(vhost_names "$conf")
-        [[ $names == *"$q"* ]] && items+=("$(basename "$conf" .conf)" "$names")
-    done
+    while read -r conf; do
+        [[ $conf == *-le-ssl ]] && site_exists "${conf%-le-ssl}" && continue
+        names=$(vhost_names "$(site_conf "$conf")")
+        [[ $names == *"$q"* ]] && items+=("$conf" "$names")
+    done < <(site_bases)
     ((${#items[@]})) || { msg "No vhost matches: $q"; return 0; }
     conf=$(wt --menu "Sites matching \"$q\":" 22 "$W" 14 "${items[@]}") || return 0
-    site_info "/etc/apache2/sites-available/$conf.conf"
+    site_info "$conf"
 }
 
 site_info() {
-    local conf=$1 base server enabled ssl_conf cert_dir docroot folder type git_info cert_info
-    base=$(basename "$conf" .conf)
+    local base=$1 conf server enabled ssl_conf cert_dir docroot folder type git_info cert_info
+    conf=$(site_conf "$base")
     server=$(awk '$1 == "ServerName" { print $2; exit }' "$conf")
-    enabled=no; [[ -e /etc/apache2/sites-enabled/$base.conf ]] && enabled=yes
+    enabled=no; site_enabled "$base" && enabled=yes
     docroot=$(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")
     folder=$docroot type=standalone
     if [[ $docroot == */public && -f ${docroot%/public}/artisan ]]; then folder=${docroot%/public} type=laravel; fi
@@ -538,7 +610,7 @@ Branch:   $(git -c safe.directory='*' -C "$folder" rev-parse --abbrev-ref HEAD 2
 Last:     $(git -c safe.directory='*' -C "$folder" log -1 --format='%h %s (%cr)' 2>/dev/null)"
     fi
 
-    ssl_conf=/etc/apache2/sites-available/$base-le-ssl.conf
+    ssl_conf=$(site_conf "$base-le-ssl")
     if [[ -f $ssl_conf ]]; then
         cert_dir=$(awk '$1 == "SSLCertificateFile" { print $2; exit }' "$ssl_conf")
         cert_dir=$(dirname "$cert_dir")
