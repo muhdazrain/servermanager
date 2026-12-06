@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.9.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.10.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -39,6 +39,21 @@ set_env() {
     cat "$tmp" >"$file" && rm -f "$tmp"
 }
 
+# Set "key = value" in a php.ini: replaces the first (possibly ;commented) line for key, else appends.
+set_ini() {
+    local file=$1 tmp
+    tmp=$(mktemp)
+    K=$2 V=$3 awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+        !done && $0 ~ "^[;[:space:]]*" k "[[:space:]]*=" { print k " = " v; done = 1; next }
+        { print }
+        END { if (!done) print k " = " v }' "$file" >"$tmp"
+    cat "$tmp" >"$file" && rm -f "$tmp"
+}
+
+get_ini() {
+    K=$2 awk 'BEGIN { k = ENVIRON["K"] } $0 ~ "^" k "[[:space:]]*=" { sub(/^[^=]*=[[:space:]]*/, ""); print; exit }' "$1"
+}
+
 selftest() {
     local d f
     f=$(mktemp)
@@ -53,6 +68,15 @@ DB_HOST=127.0.0.1
 DB_PASSWORD='p@ss w/rd&\1'
 APP_TIMEZONE=Asia/Kuala_Lumpur
 DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
+    rm -f "$f"
+    f=$(mktemp)
+    printf '[PHP]\nmemory_limit = 128M\n;max_execution_time = 30\nupload_max_filesize = 2M\n' >"$f"
+    set_ini "$f" memory_limit 512M
+    set_ini "$f" max_execution_time 300
+    set_ini "$f" post_max_size 64M
+    [[ $(get_ini "$f" memory_limit) == 512M && $(get_ini "$f" max_execution_time) == 300 \
+        && $(get_ini "$f" post_max_size) == 64M && $(get_ini "$f" upload_max_filesize) == 2M ]] \
+        || { echo "FAIL: set_ini"; cat "$f"; exit 1; }
     rm -f "$f"
     for d in example.com example.com.my example.co.uk; do is_base_domain "$d" || { echo "FAIL: $d should be base"; exit 1; }; done
     for d in app.example.com app.example.com.my a.b.example.com; do ! is_base_domain "$d" || { echo "FAIL: $d should be subdomain"; exit 1; }; done
@@ -370,6 +394,47 @@ self_update() {
     rm -f "$tmp"
 }
 
+# php.ini used by Apache's mod_php (not the CLI one): from the enabled php module, else the newest installed.
+php_ini() {
+    local load v
+    for load in /etc/apache2/mods-enabled/php*.load; do
+        [[ -e $load ]] || continue
+        v=$(basename "$load" .load); v=${v#php}
+        [[ -f /etc/php/$v/apache2/php.ini ]] && { echo "/etc/php/$v/apache2/php.ini"; return; }
+    done
+    find /etc/php -path '*/apache2/php.ini' 2>/dev/null | sort -V | tail -1 || true
+}
+
+php_settings() {
+    local ini key items val pattern hint
+    ini=$(php_ini)
+    [[ -n $ini ]] || { msg "No Apache php.ini found in /etc/php/*/apache2/."; return 0; }
+    while true; do
+        items=()
+        for key in upload_max_filesize post_max_size memory_limit max_execution_time; do
+            items+=("$key" "$(get_ini "$ini" "$key")")
+        done
+        key=$(wt --menu "PHP settings for Apache\n$ini" 15 "$W" 4 "${items[@]}") || return 0
+        case $key in
+            max_execution_time) pattern='^[0-9]+$' hint="Seconds, 0 = no limit. Example: 300" ;;
+            memory_limit) pattern='^(-1|[0-9]+[KMG]?)$' hint="Size like 512M or 1G, -1 = no limit" ;;
+            *) pattern='^[0-9]+[KMG]?$' hint="Size like 64M or 1G. post_max_size should be at least upload_max_filesize." ;;
+        esac
+        val=$(wt --inputbox "$key\n$hint" 10 "$W" "$(get_ini "$ini" "$key")") || continue
+        val=$(printf '%s' "$val" | tr '[:lower:]' '[:upper:]')
+        [[ $val =~ $pattern ]] || { msg "Invalid value for $key: $val"; continue; }
+        # One untouched copy of the original, kept the first time servermanager edits this file.
+        [[ -f $ini.servermanager.bak ]] || cp "$ini" "$ini.servermanager.bak"
+        set_ini "$ini" "$key" "$val"
+        step "Reload Apache"
+        if apache2ctl configtest && systemctl reload apache2; then
+            msg "$key = $val\n\nApache reloaded."
+        else
+            msg "$key = $val saved, but Apache didn't reload. See the terminal output."
+        fi
+    done
+}
+
 AVAIL=/etc/apache2/sites-available
 ENABLED=/etc/apache2/sites-enabled
 
@@ -506,20 +571,22 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 17 "$W" 6 \
+        choice=$(wt --menu "Choose an option:" 18 "$W" 7 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
-            5 "SSH key for GitHub/Bitbucket" \
-            6 "Exit") || exit 0
+            5 "PHP settings (upload, memory, timeout)" \
+            6 "SSH key for GitHub/Bitbucket" \
+            7 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
-            5) ssh_key ;;
-            6) exit 0 ;;
+            5) php_settings ;;
+            6) ssh_key ;;
+            7) exit 0 ;;
         esac
     done
 }
