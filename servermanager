@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.5.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.6.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -235,20 +235,15 @@ $ssl_note"
 }
 
 # Run certbot for every ServerName/ServerAlias in an Apache vhost file.
-# Method "cloudflare" validates through Cloudflare DNS instead of http; Apache still gets the cert installed.
 # Laravel sites (DocumentRoot .../public with a .env) get APP_URL switched to https.
 issue_cert() {
-    local conf=$1 method=${2:-apache} names=() n args=() docroot
+    local conf=$1 names=() n args=() docroot
     while read -r n; do
         valid_domain "$n" && names+=("$n") && args+=(-d "$n")
     done < <(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) print $i }' "$conf")
     ((${#names[@]})) || { echo "No domains found in $conf"; return 1; }
     step "certbot ${names[*]}"
-    if [[ $method == cloudflare ]]; then
-        certbot run -a dns-cloudflare --dns-cloudflare-credentials "$CF_INI" -i apache "${args[@]}" || return 1
-    else
-        certbot --apache "${args[@]}" || return 1
-    fi
+    certbot --apache "${args[@]}" || return 1
     docroot=$(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")
     if [[ $docroot == */public && -f ${docroot%/public}/.env ]]; then
         set_env "${docroot%/public}/.env" APP_URL "https://${names[0]}"
@@ -256,8 +251,7 @@ issue_cert() {
 }
 
 add_cert() {
-    local method=${1:-apache} items=() conf name note="DNS must already point to this server."
-    [[ $method == cloudflare ]] && note="Validation uses Cloudflare DNS ($CF_INI). The domain must be in that Cloudflare account."
+    local items=() conf name
     for conf in /etc/apache2/sites-enabled/*.conf; do
         [[ $conf == *-le-ssl.conf ]] && continue
         name=$(awk '$1 == "ServerName" { print $2; exit }' "$conf")
@@ -268,116 +262,12 @@ add_cert() {
     conf=$(wt --menu "Add SSL certificate for which site?" 22 "$W" 14 "${items[@]}") || return 0
     conf=/etc/apache2/sites-enabled/$conf
     name=$(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$conf")
-    wt --yesno "Issue an SSL certificate for:\n$name\n\n$note Continue?" 12 "$W" || return 0
-    if issue_cert "$conf" "$method"; then
+    wt --yesno "Issue an SSL certificate for:\n$name\n\nDNS must already point to this server. Continue?" 12 "$W" || return 0
+    if issue_cert "$conf"; then
         msg "SSL certificate installed for:\n$name"
     else
         msg "certbot failed. Check the terminal output above (often DNS not pointing here yet)."
     fi
-}
-
-CF_INI=/root/.secrets/certbot/cloudflare.ini
-
-cloudflare() {
-    local action
-    while true; do
-        action=$(wt --menu "Cloudflare DNS for SSL certificates\nCredentials: $CF_INI ($([[ -s $CF_INI ]] && echo set || echo not set))" 15 "$W" 4 \
-            token "Set API token" \
-            test "Test renewal of Cloudflare certificates (dry run)" \
-            add "Add certificate for a site via Cloudflare DNS") || return 0
-        case $action in
-            token) cf_token ;;
-            test) ensure_cf_plugin && cf_test ;;
-            add) [[ -s $CF_INI ]] || { msg "Set the API token first."; continue; }
-                ensure_cf_plugin && add_cert cloudflare ;;
-        esac
-    done
-}
-
-# Make sure certbot has a Cloudflare plugin that understands API tokens (1.1+).
-# Ubuntu 20.04's apt plugin is 0.39 (email + global key only), so offer the snap certbot there.
-# Runs in a || context where set -e is off, so every step checks its own result.
-ensure_cf_plugin() {
-    local v
-    if [[ -x /snap/bin/certbot ]]; then
-        snap list certbot-dns-cloudflare >/dev/null 2>&1 && return 0
-        step "Install snap certbot-dns-cloudflare"
-        snap set certbot trust-plugin-with-root=ok && snap install certbot-dns-cloudflare && return 0
-        msg "Installing certbot-dns-cloudflare (snap) failed. See the terminal output."; return 1
-    fi
-    v=$(dpkg-query -W -f='${Version}' python3-certbot-dns-cloudflare 2>/dev/null || true)
-    if [[ -z $v ]]; then
-        step "Install certbot Cloudflare plugin"
-        apt-get install -y python3-certbot-dns-cloudflare || { msg "Installing the Cloudflare plugin failed."; return 1; }
-        v=$(dpkg-query -W -f='${Version}' python3-certbot-dns-cloudflare)
-    fi
-    dpkg --compare-versions "$v" ge 1.1 && return 0
-    wt --yesno "The certbot Cloudflare plugin here is version $v, too old for API tokens (needs 1.1+).
-
-Switch certbot to the snap version? This:
-- removes the apt certbot packages
-- installs snap certbot (includes the Apache plugin) and certbot-dns-cloudflare
-- keeps all certificates and renewal settings in /etc/letsencrypt
-- snap certbot renews automatically with its own timer" 16 "$W" || return 1
-    step "Switch certbot to snap"
-    if ! { { command -v snap >/dev/null || apt-get install -y snapd; } \
-        && apt-get remove -y certbot python3-certbot-apache python3-certbot-dns-cloudflare \
-        && snap install --classic certbot \
-        && ln -sf /snap/bin/certbot /usr/bin/certbot \
-        && snap set certbot trust-plugin-with-root=ok \
-        && snap install certbot-dns-cloudflare; }; then
-        msg "Switching certbot to snap failed. See the terminal output."; return 1
-    fi
-    msg "certbot now runs from snap with the Cloudflare plugin."
-}
-
-# True when Cloudflare reports the token active. Header goes via stdin so the token isn't in the process list.
-cf_verify() {
-    local resp
-    resp=$(printf 'Authorization: Bearer %s' "$1" | curl -sS --max-time 10 -H @- "$2" 2>/dev/null || true)
-    [[ $resp =~ \"status\":\ ?\"active\" ]]
-}
-
-cf_token() {
-    local token account="" url
-    token=$(wt --passwordbox "Cloudflare API token\n\nCreate it at Cloudflare > My Profile (or your account) > API Tokens > Create Token, using the \"Edit zone DNS\" template for your domains." 12 "$W") || return 0
-    [[ $token =~ ^[A-Za-z0-9_-]+$ ]] || { msg "That doesn't look like an API token (letters, numbers, _ and - only)."; return 0; }
-    # Account-owned tokens (cfat_...) are verified per account; user tokens on /user.
-    url=https://api.cloudflare.com/client/v4/user/tokens/verify
-    if [[ $token == cfat_* ]]; then
-        account=$(wt --inputbox "This is an account token. Cloudflare account ID\n(Cloudflare dashboard > your domain > Overview, right side):" 10 "$W") || return 0
-        [[ $account =~ ^[a-f0-9]{32}$ ]] || { msg "Account ID should be 32 characters (0-9, a-f)."; return 0; }
-        url=https://api.cloudflare.com/client/v4/accounts/$account/tokens/verify
-    fi
-    if ! cf_verify "$token" "$url"; then
-        msg "Cloudflare rejected this token (or couldn't be reached). Nothing was saved."
-        return 0
-    fi
-    if [[ -s $CF_INI ]]; then
-        wt --defaultno --yesno "$CF_INI already exists.\n\nReplace it with this token?" 10 "$W" || return 0
-    fi
-    ensure_cf_plugin || return 0
-    mkdir -p "$(dirname "$CF_INI")" && chmod 700 "$(dirname "$CF_INI")"
-    (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$token" >"$CF_INI")
-    chmod 600 "$CF_INI"
-    msg "Token verified and saved to $CF_INI."
-}
-
-cf_test() {
-    local conf name ok="" failed=""
-    for conf in /etc/letsencrypt/renewal/*.conf; do
-        grep -q 'authenticator = dns-cloudflare' "$conf" 2>/dev/null || continue
-        name=$(basename "$conf" .conf)
-        step "Dry run renewal: $name"
-        if certbot renew --cert-name "$name" --dry-run; then ok+="  $name"$'\n'; else failed+="  $name"$'\n'; fi
-    done
-    [[ -n $ok$failed ]] || { msg "No certificates use Cloudflare DNS validation."; return 0; }
-    msg "Dry run results:
-
-OK:
-${ok:-  none}
-Failed (see terminal output):
-${failed:-  none}"
 }
 
 LIVE=/etc/letsencrypt/live
@@ -528,20 +418,18 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 17 "$W" 6 \
+        choice=$(wt --menu "Choose an option:" 16 "$W" 5 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "SSL certificates" \
-            4 "Cloudflare DNS (SSL via Cloudflare)" \
-            5 "SSH key for GitHub/Bitbucket" \
-            6 "Exit") || exit 0
+            4 "SSH key for GitHub/Bitbucket" \
+            5 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) certs ;;
-            4) cloudflare ;;
-            5) ssh_key ;;
-            6) exit 0 ;;
+            4) ssh_key ;;
+            5) exit 0 ;;
         esac
     done
 }
