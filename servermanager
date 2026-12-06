@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.12.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.13.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -484,6 +484,18 @@ browsershot_todo() {
     return 0
 }
 
+# Install Node.js 22 from NodeSource (replaces an older distro node).
+install_node22() {
+    step "Install Node.js 22"
+    if [[ $OS == debian ]]; then
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+        apt-get install -y nodejs
+    else
+        curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
+        dnf install -y nodejs
+    fi
+}
+
 browsershot() {
     local web_cache todo node_major pptr
     web_cache="$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer"
@@ -496,16 +508,7 @@ browsershot() {
 
     trap on_error ERR
     node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
-    if [[ -z $node_major || $node_major -lt 20 ]]; then
-        step "Install Node.js 22"
-        if [[ $OS == debian ]]; then
-            curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-            apt-get install -y nodejs
-        else
-            curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
-            dnf install -y nodejs
-        fi
-    fi
+    [[ -n $node_major && $node_major -ge 20 ]] || install_node22
     if [[ ! -d "$(npm root -g)/puppeteer" ]]; then
         step "npm install -g puppeteer"
         PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
@@ -528,15 +531,43 @@ browsershot() {
     msg "Browsershot installed.\n\nNode: $(node -v)\nChrome: $web_cache"
 }
 
+# PM2 process manager for Node apps, started on boot as the user who ran servermanager.
+pm2_plugin() {
+    local user home boot
+    user=${SUDO_USER:-root}
+    home=$(getent passwd "$user" | cut -d: -f6)
+    if command -v pm2 >/dev/null; then
+        boot=$(systemctl is-enabled "pm2-$user" 2>/dev/null || true)
+        msg "PM2 is installed.\n\nVersion:   $(pm2 -v 2>/dev/null | tail -1)\nBoot unit: pm2-$user (${boot:-not set up})\n\nAfter starting your apps as $user, run \"pm2 save\" so they come back after a reboot."
+        return 0
+    fi
+    wt --yesno "Install PM2? This will:
+
+- $(command -v node >/dev/null && echo "use the installed Node.js $(node -v)" || echo "install Node.js 22 (NodeSource)")
+- npm install -g pm2
+- start PM2 on boot for user $user (systemd unit pm2-$user)" 14 "$W" || return 0
+
+    trap on_error ERR
+    command -v node >/dev/null || install_node22
+    step "npm install -g pm2"
+    npm install -g pm2
+    step "PM2 startup for $user"
+    env PATH="$PATH" "$(npm prefix -g)/bin/pm2" startup systemd -u "$user" --hp "$home"
+    trap - ERR
+    msg "PM2 installed and set to start on boot for $user.\n\nStart apps as $user with \"pm2 start ...\", then run \"pm2 save\"."
+}
+
 plugins() {
     local choice state
     while true; do
         state="not installed"
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
-        choice=$(wt --menu "Plugins / libraries:" 12 "$W" 1 \
-            browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)") || return 0
+        choice=$(wt --menu "Plugins / libraries:" 13 "$W" 2 \
+            browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
+            pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))") || return 0
         case $choice in
             browsershot) browsershot ;;
+            pm2) pm2_plugin ;;
         esac
     done
 }
@@ -740,7 +771,7 @@ main() {
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             5 "PHP settings (upload, memory, timeout)" \
-            6 "Plugins / libraries (Browsershot)" \
+            6 "Plugins / libraries (Browsershot, PM2)" \
             7 "SSH key for GitHub/Bitbucket" \
             8 "Exit") || exit 0
         case $choice in
