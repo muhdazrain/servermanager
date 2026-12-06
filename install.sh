@@ -40,6 +40,25 @@ fi
 
 a2enmod -q rewrite
 
+# Browsershot (spatie/laravel-pdf) needs Node, a global puppeteer and a Chrome it can find.
+if ! command -v node >/dev/null; then
+    echo "  missing:  node -> nodejs 22 (NodeSource; distro node is too old on some Ubuntu releases)"
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    apt-get install -y nodejs
+fi
+if [[ ! -d "$(npm root -g)/puppeteer" ]]; then
+    echo "  missing:  puppeteer -> npm install -g puppeteer"
+    PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
+fi
+# Chrome goes in www-data's home cache, where puppeteer looks by default when PHP runs as www-data.
+# shortcut: processes running as another user (root, your SSH user) won't find it; use ->setChromePath() there if needed.
+www_cache="$(getent passwd www-data | cut -d: -f6)/.cache/puppeteer"
+if [[ ! -d $www_cache/chrome ]]; then
+    echo "  missing:  Chrome for puppeteer -> $www_cache"
+    PUPPETEER_CACHE_DIR=$www_cache puppeteer browsers install chrome --install-deps
+    chown -R www-data: "$(dirname "$www_cache")"
+fi
+
 # BASH_SOURCE is empty when piped through curl, so only then download.
 src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/servermanager"
 if [[ -n ${BASH_SOURCE[0]:-} && -f $src ]]; then
