@@ -12,6 +12,8 @@ This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer
 
 PDF (spatie/laravel-pdf, Browsershot): Puppeteer is installed globally and Chrome is installed in www-data's home (`/var/www/.cache/puppeteer`), so PDFs work from web requests and from queue workers running as www-data, with no app config. Code running as another user (root, your SSH user) needs `->setChromePath()`.
 
+servermanager updates itself: each time it starts, it compares itself with the latest version on GitHub and, if they differ, replaces itself and restarts. If it can't reach GitHub, it starts the installed version. New dependencies still need the install command above.
+
 ## Use
 
 ```bash
@@ -20,6 +22,7 @@ servermanager
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site** and answer the prompts.
+3. **SSL certificates** lists every certificate with its days left. Pick one to renew it now or delete it; both ask for confirmation first. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
 
 Notes:
 - `www.` is added automatically for base domains (`example.com`, `example.com.my`) and not for subdomains (`app.example.com`).

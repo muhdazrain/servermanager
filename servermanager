@@ -3,6 +3,8 @@
 set -euo pipefail
 
 TITLE="Server Manager"
+REPO="muhdazrain/servermanager"
+INSTALLED=/usr/local/bin/servermanager
 KEY=/root/.ssh/id_ed25519
 STEP=""
 
@@ -154,19 +156,91 @@ Folder:  $dir
 Type:    $type$([[ $url == https* ]] || printf '\n\nSSL later:\n%s' "$certcmd")"
 }
 
+LIVE=/etc/letsencrypt/live
+
+cert_days_left() {
+    local end
+    end=$(openssl x509 -enddate -noout -in "$LIVE/$1/cert.pem" | cut -d= -f2)
+    echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+}
+
+certs() {
+    local items=() d name action domains ssl_confs conf
+    while true; do
+        items=()
+        for d in "$LIVE"/*/; do
+            [[ -f $d/cert.pem ]] || continue
+            name=$(basename "$d")
+            items+=("$name" "expires in $(cert_days_left "$name") days")
+        done
+        ((${#items[@]})) || { msg "No SSL certificates found in $LIVE."; return 0; }
+        name=$(wt --menu "SSL certificates:" 20 70 10 "${items[@]}") || return 0
+
+        domains=$(openssl x509 -noout -ext subjectAltName -in "$LIVE/$name/cert.pem" | grep -o 'DNS:[^,]*' | cut -d: -f2 | tr '\n' ' ')
+        action=$(wt --menu "Certificate: $name\nDomains: $domains\nExpires in $(cert_days_left "$name") days" 14 70 2 \
+            renew "Renew now" \
+            delete "Delete certificate") || continue
+
+        trap on_error ERR
+        if [[ $action == renew ]]; then
+            wt --yesno "Renew the certificate for $name now?\n\nDomains: $domains" 10 70 || { trap - ERR; continue; }
+            step "Renew $name"
+            certbot renew --cert-name "$name" --force-renewal
+            systemctl reload apache2
+            msg "Renewed $name. Expires in $(cert_days_left "$name") days."
+        else
+            # Apache won't start while an enabled vhost points at deleted cert files, so disable those first.
+            ssl_confs=$(grep -lF "$LIVE/$name/" /etc/apache2/sites-enabled/* 2>/dev/null || true)
+            wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 76 || { trap - ERR; continue; }
+            step "Delete $name"
+            for conf in $ssl_confs; do
+                a2dissite -q "$(basename "$conf" .conf)"
+                # Remove the redirect certbot added to the matching http vhost (<site>.conf for <site>-le-ssl.conf).
+                conf=/etc/apache2/sites-available/$(basename "$conf" -le-ssl.conf).conf
+                [[ ! -f $conf ]] || sed -i '/RewriteCond %{SERVER_NAME} =/d; /RewriteRule \^ https:\/\/%{SERVER_NAME}/d' "$conf"
+            done
+            certbot delete --cert-name "$name" --non-interactive
+            apache2ctl configtest
+            systemctl reload apache2
+            msg "Deleted $name. The site now serves http only."
+        fi
+        trap - ERR
+    done
+}
+
+# Compare the installed script with the latest on GitHub; replace and restart if it differs.
+# Offline, a private repo, or a broken download just skips the update.
+self_update() {
+    [[ $0 == "$INSTALLED" ]] || return 0
+    local tmp
+    tmp=$(mktemp)
+    if curl -fsS --max-time 5 "https://raw.githubusercontent.com/$REPO/main/servermanager" -o "$tmp" 2>/dev/null \
+        && [[ $(head -1 "$tmp") == '#!/usr/bin/env bash' ]] && bash -n "$tmp" \
+        && ! cmp -s "$tmp" "$INSTALLED"; then
+        install -m 755 "$tmp" "$INSTALLED"
+        rm -f "$tmp"
+        echo "servermanager updated to the latest version, restarting..."
+        exec "$INSTALLED" "$@"
+    fi
+    rm -f "$tmp"
+}
+
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+    self_update "$@"
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 14 60 3 \
+        choice=$(wt --menu "Choose an option:" 15 60 4 \
             1 "Deploy new site" \
-            2 "SSH key for GitHub/Bitbucket" \
-            3 "Exit") || exit 0
+            2 "SSL certificates" \
+            3 "SSH key for GitHub/Bitbucket" \
+            4 "Exit") || exit 0
         case $choice in
             1) deploy ;;
-            2) ssh_key ;;
-            3) exit 0 ;;
+            2) certs ;;
+            3) ssh_key ;;
+            4) exit 0 ;;
         esac
     done
 }
