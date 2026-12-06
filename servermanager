@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.15.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.16.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -196,7 +196,50 @@ $(cat "$KEY.pub")"
 }
 
 deploy() {
-    local repo branch domain name folder dir type domains alias_line="" docroot
+    local mode
+    mode=$(wt --menu "Deploy new site:" 12 "$W" 2 \
+        fresh "Fresh install: clone repo, composer, .env, npm, vhost, SSL" \
+        existing "Existing folder (e.g. migrated): vhost and SSL only") || return 0
+    if [[ $mode == existing ]]; then deploy_existing; else deploy_fresh; fi
+}
+
+# Folder already on the server: detect Laravel, fix its storage permissions, then vhost and SSL.
+deploy_existing() {
+    local domain dir type docroot perm_line=""
+    domain=$(wt --inputbox "Domain (example.com or app.example.com):" 8 "$W") || return 0
+    domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+    valid_domain "$domain" || { msg "Invalid domain: $domain"; return 0; }
+    ! site_exists "$domain" || { msg "Vhost already exists: $(site_conf "$domain")"; return 0; }
+    dir=$(wt --inputbox "Site folder on this server:" 8 "$W" /var/www/html/) || return 0
+    dir=${dir%/}
+    [[ $dir == /* && -d $dir ]] || { msg "Folder not found: $dir"; return 0; }
+    type=standalone docroot=$dir
+    if [[ -f $dir/artisan && -d $dir/public ]]; then
+        type=laravel docroot=$dir/public
+        perm_line="
+Storage: storage and bootstrap/cache made writable for $WEB_USER"
+    fi
+    wt --yesno "Domain:  $domain$(is_base_domain "$domain" && echo ", www.$domain")
+Folder:  $dir
+Type:    $type (detected)
+Docroot: $docroot$perm_line
+
+Only the vhost and SSL are set up. Nothing in the folder is installed or changed$([[ $type == laravel ]] && echo " except those permissions").
+
+Go ahead?" 16 "$W" || return 0
+
+    trap on_error ERR
+    if [[ $type == laravel ]]; then
+        step "Storage permissions"
+        chgrp -R "$WEB_USER" "$dir/storage" "$dir/bootstrap/cache"
+        chmod -R g+w "$dir/storage" "$dir/bootstrap/cache"
+        selinux_rw "$dir/storage" "$dir/bootstrap/cache"
+    fi
+    vhost_and_ssl "$domain" "$docroot" "$dir" "$type"
+}
+
+deploy_fresh() {
+    local repo branch domain name folder dir type docroot
     repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 "$W") || return 0
     [[ -n $repo ]] || { msg "Repo URL is required."; return 0; }
     branch=$(wt --inputbox "Branch:" 8 "$W" main) || return 0
@@ -229,15 +272,9 @@ Database: skipped"
         fi
     fi
 
-    domains=$domain
-    if is_base_domain "$domain"; then
-        domains="$domain, www.$domain"
-        alias_line="    ServerAlias www.$domain"
-    fi
-
     wt --yesno "Repo:    $repo
 Branch:  $branch
-Domain:  $domains
+Domain:  $domain$(is_base_domain "$domain" && echo ", www.$domain")
 Folder:  $dir
 Type:    $type$db_line
 
@@ -292,6 +329,17 @@ Go ahead?" 15 "$W" || return 0
         if wt --yesno "Edit .env now?" 8 "$W"; then "${EDITOR:-nano}" "$dir/.env"; fi
     fi
 
+    vhost_and_ssl "$domain" "$docroot" "$dir" "$type"
+}
+
+# Write and enable the vhost for a site folder, then offer certbot and show the result.
+# Called with the ERR trap active; www is aliased for base domains.
+vhost_and_ssl() {
+    local domain=$1 docroot=$2 dir=$3 type=$4 domains=$1 alias_line=""
+    if is_base_domain "$domain"; then
+        domains="$domain, www.$domain"
+        alias_line="    ServerAlias www.$domain"
+    fi
     step "Apache vhost"
     cat >"$AVAIL/$domain.conf" <<EOF
 <VirtualHost *:80>
