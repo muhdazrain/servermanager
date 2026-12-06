@@ -27,6 +27,7 @@ servermanager
 Notes:
 - `www.` is added automatically for base domains (`example.com`, `example.com.my`) and not for subdomains (`app.example.com`).
 - Laravel `.env` gets `APP_URL` (https once certbot succeeds), `APP_TIMEZONE=Asia/Kuala_Lumpur` and, unless you leave the database name empty, `DB_CONNECTION=mysql` with the host, name, username and password you enter.
+- If the repo has a `package.json`, it runs `npm install`, then `npm run build` when a build script exists.
 - Migrations are not run. Run them yourself after checking `.env`.
 - Point DNS at the server before saying yes to certbot.
 
@@ -43,7 +44,7 @@ Notes:
 Servers only update when `VERSION` goes up, so every change needs:
 
 1. Bump `VERSION="X.Y.Z"` at the top of `servermanager`.
-2. Commit, then tag the commit: `git tag vX.Y.Z && git push --follow-tags`.
+2. Commit, then tag the commit: `git tag -a vX.Y.Z -m vX.Y.Z && git push --follow-tags` (annotated: `--follow-tags` skips plain tags).
 
 ## Check
 

@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.0.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.1.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -168,6 +168,16 @@ Go ahead?" 15 76 || return 0
         fi
         php "$dir/artisan" key:generate --force
         php "$dir/artisan" storage:link
+    fi
+
+    if [[ -f $dir/package.json ]]; then
+        step "npm install"
+        npm install --prefix "$dir"
+        # public/build is usually gitignored, so assets must be built on the server.
+        if grep -q '"build"' "$dir/package.json"; then
+            step "npm run build"
+            npm run build --prefix "$dir"
+        fi
     fi
 
     step "Set ownership"
