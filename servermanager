@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.13.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.14.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -557,6 +557,57 @@ pm2_plugin() {
     msg "PM2 installed and set to start on boot for $user.\n\nStart apps as $user with \"pm2 start ...\", then run \"pm2 save\"."
 }
 
+# Copy a folder's contents to or from another server over SSH. rsync shows one progress line for the
+# whole transfer and resumes on a re-run; scp is the fallback when the other side has no rsync.
+migrate() {
+    local dir remote port src dst rsrc rdst from to
+    dir=$(wt --menu "Folder migration over SSH:" 12 "$W" 2 \
+        send "Send a folder from this server to another" \
+        fetch "Fetch a folder from another server to this one") || return 0
+    remote=$(wt --inputbox "Other server (user@host):" 8 "$W" "root@") || return 0
+    [[ $remote =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.:-]+$ ]] || { msg "Use the form user@host, for example root@1.2.3.4"; return 0; }
+    port=$(wt --inputbox "SSH port:" 8 "$W" 22) || return 0
+    [[ $port =~ ^[0-9]+$ ]] || { msg "Invalid port: $port"; return 0; }
+    src=$(wt --inputbox "Source folder$([[ $dir == fetch ]] && echo " on $remote" || echo " on this server"):" 8 "$W" /var/www/html/) || return 0
+    dst=$(wt --inputbox "Destination folder$([[ $dir == send ]] && echo " on $remote" || echo " on this server")\n(the source folder's contents go into it; created if missing):" 10 "$W" "$src") || return 0
+    [[ $src == /* && $dst == /* && $src != *$'\n'* && $dst != *$'\n'* ]] || { msg "Use absolute paths, like /var/www/html/site"; return 0; }
+    src=${src%/} dst=${dst%/}
+    if [[ $dir == send ]]; then
+        [[ -d $src ]] || { msg "Folder not found on this server: $src"; return 0; }
+        rsrc=$src/ rdst=$remote:$dst/ from="this server:$src" to="$remote:$dst"
+    else
+        mkdir -p "$dst"
+        rsrc=$remote:$src/ rdst=$dst/ from="$remote:$src" to="this server:$dst"
+    fi
+    wt --yesno "Copy the contents of
+  $from
+into
+  $to
+(SSH port $port)
+
+Existing files with the same name are overwritten; nothing is deleted.
+You may be asked for $remote's password in the terminal." 16 "$W" || return 0
+
+    clear
+    if command -v rsync >/dev/null; then
+        step "rsync $from -> $to"
+        if rsync -a --info=progress2 --human-readable -e "ssh -p $port" "$rsrc" "$rdst"; then
+            msg "Copied $from\nto $to"
+            return 0
+        fi
+        wt --yesno "rsync failed (see the terminal; often the other server has no rsync).\n\nTry again with scp? It shows progress per file and doesn't resume." 12 "$W" || return 0
+    fi
+    step "scp $from -> $to"
+    # "src/." copies the folder's contents, like rsync's trailing slash.
+    local ok=0
+    if [[ $dir == send ]]; then
+        scp -r -P "$port" "$src/." "$remote:$dst" || ok=$?
+    else
+        scp -r -P "$port" "$remote:$src/." "$dst" || ok=$?
+    fi
+    if ((ok == 0)); then msg "Copied $from\nto $to"; else msg "scp failed. See the terminal output."; fi
+}
+
 plugins() {
     local choice state
     while true; do
@@ -765,15 +816,16 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 19 "$W" 8 \
+        choice=$(wt --menu "Choose an option:" 20 "$W" 9 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             5 "PHP settings (upload, memory, timeout)" \
             6 "Plugins / libraries (Browsershot, PM2)" \
-            7 "SSH key for GitHub/Bitbucket" \
-            8 "Exit") || exit 0
+            7 "Migrate folder to/from another server (rsync/scp)" \
+            8 "SSH key for GitHub/Bitbucket" \
+            9 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -781,8 +833,9 @@ main() {
             4) certs ;;
             5) php_settings ;;
             6) plugins ;;
-            7) ssh_key ;;
-            8) exit 0 ;;
+            7) migrate ;;
+            8) ssh_key ;;
+            9) exit 0 ;;
         esac
     done
 }
