@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.16.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.17.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -102,6 +102,8 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     if ! { is_newer 1.0.0 1.0.1 && is_newer 1.9.0 1.10.0 && ! is_newer 1.0.0 1.0.0 && ! is_newer 1.2.0 1.1.9; }; then
         echo "FAIL: is_newer"; exit 1
     fi
+    for d in '0 3 * * * php x' '*/5 * * * * cd /a && b' '@daily /bin/true'; do valid_cron_line "$d" || { echo "FAIL: cron $d should be valid"; exit 1; }; done
+    for d in '* * * *' 'hello world' '0 3 * * *'; do ! valid_cron_line "$d" || { echo "FAIL: cron $d should be invalid"; exit 1; }; done
     echo "selftest OK"
 }
 
@@ -957,6 +959,171 @@ Docroot:  $docroot
 Repo:     $git_info"
 }
 
+# Crontab of the web user: Laravel apps run schedule:run there, so the app can write its own files.
+cron_list() { crontab -u "$WEB_USER" -l 2>/dev/null || true; }
+cron_add() { { cron_list; printf '%s\n' "$1"; } | crontab -u "$WEB_USER" -; }
+
+# 5 time fields (or an @keyword) followed by a command.
+valid_cron_line() {
+    [[ $1 =~ ^(@(reboot|hourly|daily|weekly|monthly|yearly|annually|midnight)|[^[:space:]]+([[:space:]]+[^[:space:]]+){4})[[:space:]]+[^[:space:]] ]]
+}
+
+cron_has_schedule() { [[ -n $(cron_list | grep -F "cd '$1' " | grep 'schedule:run') ]]; }
+
+cron_remove_schedule() {
+    cron_list | K="cd '$1' " awk '!(index($0, ENVIRON["K"]) && /schedule:run/)' | crontab -u "$WEB_USER" -
+}
+
+# "folder domain" for every enabled Laravel site (artisan next to a public/ docroot).
+laravel_apps() {
+    local base conf docroot seen=" "
+    while read -r base; do
+        site_enabled "$base" || continue
+        conf=$(site_conf "$base")
+        docroot=$(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")
+        [[ $docroot == */public && -f ${docroot%/public}/artisan ]] || continue
+        [[ $seen == *" ${docroot%/public} "* ]] && continue
+        seen+="${docroot%/public} "
+        echo "${docroot%/public} $(vhost_names "$conf" | cut -d' ' -f1)"
+    done < <(site_bases)
+}
+
+crontab_manager() {
+    command -v crontab >/dev/null || { msg "crontab not found. Install cron from Plugins / libraries > Essential tools."; return 0; }
+    local choice folder name items st line tmp svc=cron
+    [[ $OS == rhel ]] && svc=crond
+    while true; do
+        items=()
+        while read -r folder name; do
+            [[ -n $folder ]] || continue
+            if cron_has_schedule "$folder"; then st="[installed]    "; else st="[not installed]"; fi
+            items+=("$folder" "$st $name")
+        done < <(laravel_apps)
+        items+=(manual "Add a custom cron job" view "View the $WEB_USER crontab")
+        choice=$(wt --menu "Crontab Manager (jobs run as $WEB_USER).\nLaravel apps: pick one to install or remove its scheduler." 22 "$W" 12 "${items[@]}") || return 0
+        case $choice in
+            manual)
+                line=$(wt --inputbox "Cron line (5 time fields + command), e.g.\n0 3 * * * cd /var/www/html/app && php artisan backup:run" 10 "$W") || continue
+                valid_cron_line "$line" || { msg "Not a valid cron line: $line"; continue; }
+                wt --yesno "Add to the $WEB_USER crontab?\n\n$line" 12 "$W" || continue
+                step "Add cron job"
+                if cron_add "$line"; then
+                    systemctl enable --now "$svc" >/dev/null 2>&1 || true
+                    msg "Added."
+                else
+                    msg "Could not write the crontab. See the terminal output."
+                fi ;;
+            view)
+                tmp=$(mktemp)
+                cron_list >"$tmp"
+                [[ -s $tmp ]] || echo "(empty)" >"$tmp"
+                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W"
+                rm -f "$tmp" ;;
+            *)
+                if cron_has_schedule "$choice"; then
+                    wt --defaultno --yesno "Remove the Laravel scheduler cron for\n$choice ?" 10 "$W" || continue
+                    step "Remove scheduler cron"
+                    if cron_remove_schedule "$choice"; then msg "Removed."; else msg "Failed. See the terminal output."; fi
+                else
+                    line="* * * * * cd '$choice' && php artisan schedule:run >> /dev/null 2>&1"
+                    wt --yesno "Install the Laravel scheduler for\n$choice\n\n$line" 14 "$W" || continue
+                    step "Install scheduler cron"
+                    if cron_add "$line"; then
+                        systemctl enable --now "$svc" >/dev/null 2>&1 || true
+                        msg "Installed. Laravel's scheduler now runs every minute as $WEB_USER."
+                    else
+                        msg "Could not write the crontab. See the terminal output."
+                    fi
+                fi ;;
+        esac
+    done
+}
+
+# --- Ask AI (OpenRouter) ---
+AI_CFG=/root/.servermanager.env   # OPENROUTER_API_KEY, OPENROUTER_MODEL, AI_SERVER_CONTEXT=on|off; mode 600
+AI_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash-1017
+
+# Value of KEY in the env file, without the quotes set_env may have added.
+ai_get() {
+    [[ -f $AI_CFG ]] || return 0
+    K=$1 awk 'BEGIN { k = ENVIRON["K"] } index($0, k "=") == 1 { v = substr($0, length(k) + 2); gsub(/^'"'"'|'"'"'$/, "", v); print v; exit }' "$AI_CFG"
+}
+ai_set() { touch "$AI_CFG" && chmod 600 "$AI_CFG" && set_env "$AI_CFG" "$1" "$2"; }
+ai_model() { local m; m=$(ai_get OPENROUTER_MODEL); echo "${m:-$AI_MODEL_DEFAULT}"; }
+
+# Opt-in snapshot of this server, sent as part of the system prompt.
+ai_context() {
+    local conf log=/var/log/apache2/error.log
+    [[ $OS == rhel ]] && log=/var/log/httpd/error_log
+    echo "Server context:"
+    # shellcheck disable=SC1091
+    echo "OS: $(. /etc/os-release && echo "$PRETTY_NAME"); host: $(hostname); $(uptime -p)"
+    echo "$(php -v 2>/dev/null | head -1); $HTTPD: $(systemctl is-active "$HTTPD")"
+    free -h | sed -n 1,2p
+    df -h / | tail -1
+    echo "Enabled sites (domains -> docroot):"
+    while read -r conf; do
+        echo "- $(vhost_names "$conf") -> $(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")"
+    done < <(enabled_confs)
+    echo "Last 30 lines of $log:"
+    tail -n 30 "$log" 2>/dev/null
+}
+
+ai_chat() {
+    command -v jq >/dev/null || { msg "jq is missing. Install it from Plugins / libraries > Essential tools."; return 0; }
+    local key model q hist='[]' sys payload hdr out
+    key=$(ai_get OPENROUTER_API_KEY)
+    [[ -n $key ]] || { msg "Set the OpenRouter API key first."; return 0; }
+    model=$(ai_model)
+    sys="You are a server assistant for a Linux server running Apache, PHP and Laravel apps. The user reads you in a terminal: answer concisely in plain text, no markdown tables. You only advise; you cannot run commands."
+    if [[ $(ai_get AI_SERVER_CONTEXT) == on ]]; then sys+=$'\n\n'"$(ai_context 2>/dev/null || true)"; fi
+    while true; do
+        q=$(wt --inputbox "Ask ($model). Cancel to leave the chat:" 8 "$W") || return 0
+        [[ -n $q ]] || continue
+        hist=$(jq -c --arg q "$q" '. + [{role: "user", content: $q}]' <<<"$hist")
+        payload=$(jq -nc --arg m "$model" --arg s "$sys" --argjson h "$hist" '{model: $m, messages: ([{role: "system", content: $s}] + $h)}')
+        hdr=$(mktemp)   # header file keeps the key out of the process list
+        printf 'Authorization: Bearer %s\n' "$key" >"$hdr"
+        echo "Asking $model..."
+        out=$(curl -sS --max-time 120 https://openrouter.ai/api/v1/chat/completions \
+            -H @"$hdr" -H 'Content-Type: application/json' -d "$payload" 2>&1) || true
+        rm -f "$hdr"
+        out=$(jq -r '.choices[0].message.content // .error.message // "No reply from OpenRouter."' <<<"$out" 2>/dev/null || echo "Bad reply: $out")
+        hist=$(jq -c --arg a "$out" '. + [{role: "assistant", content: $a}] | .[-10:]' <<<"$hist")
+        hdr=$(mktemp)
+        printf 'Q: %s\n\n%s\n' "$q" "$out" | fold -s -w $((W - 6)) >"$hdr"
+        whiptail --title "$TITLE" --scrolltext --textbox "$hdr" 22 "$W"
+        rm -f "$hdr"
+    done
+}
+
+ai() {
+    local choice k
+    while true; do
+        k="not set"; [[ -n $(ai_get OPENROUTER_API_KEY) ]] && k="set"
+        choice=$(wt --menu "Ask AI (OpenRouter):" 14 "$W" 4 \
+            chat "Ask a question" \
+            key "API key ($k)" \
+            model "Model: $(ai_model)" \
+            context "Server context: $([[ $(ai_get AI_SERVER_CONTEXT) == on ]] && echo on || echo off)") || return 0
+        case $choice in
+            chat) ai_chat ;;
+            key)
+                k=$(wt --passwordbox "OpenRouter API key (stored in $AI_CFG, root only):" 8 "$W") || continue
+                if [[ -n $k ]]; then ai_set OPENROUTER_API_KEY "$k"; fi ;;
+            model)
+                k=$(wt --inputbox "OpenRouter model ID:" 8 "$W" "$(ai_model)") || continue
+                ai_set OPENROUTER_MODEL "${k:-$AI_MODEL_DEFAULT}" ;;
+            context)
+                if [[ $(ai_get AI_SERVER_CONTEXT) == on ]]; then
+                    ai_set AI_SERVER_CONTEXT off
+                elif wt --defaultno --yesno "Send a server snapshot with every chat to OpenRouter?\n\nIncludes: OS, uptime, memory, disk, PHP and Apache status, enabled sites and docroots, and the last 30 lines of the Apache error log (may hold IPs and paths). No .env files or credentials." 16 "$W"; then
+                    ai_set AI_SERVER_CONTEXT on
+                fi ;;
+        esac
+    done
+}
+
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
@@ -968,7 +1135,7 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 20 "$W" 9 \
+        choice=$(wt --menu "Choose an option:" 22 "$W" 11 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
@@ -977,7 +1144,9 @@ main() {
             6 "Plugins / libraries (tools, Redis, Memcached, PDF, PM2)" \
             7 "Migrate folder to/from another server (rsync/scp)" \
             8 "SSH key for GitHub/Bitbucket" \
-            9 "Exit") || exit 0
+            9 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            10 "Ask AI (OpenRouter chatbot)" \
+            11 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -987,7 +1156,9 @@ main() {
             6) plugins ;;
             7) migrate ;;
             8) ssh_key ;;
-            9) exit 0 ;;
+            9) crontab_manager ;;
+            10) ai ;;
+            11) exit 0 ;;
         esac
     done
 }
