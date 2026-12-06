@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.2.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.3.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -65,6 +65,11 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
 }
 
 # whiptail writes the answer to stderr; swap so we can capture it.
+# Box width follows the terminal: 6 columns margin, between 60 and 110.
+W=$(( $(tput cols 2>/dev/null || echo 80) - 6 ))
+((W > 110)) && W=110
+((W < 60)) && W=60
+
 wt() { whiptail --title "$TITLE" "$@" 3>&1 1>&2 2>&3; }
 msg() { whiptail --title "$TITLE" --msgbox "$1" 0 0; }
 step() { STEP=$1; printf '\n\033[1;34m==> %s\033[0m\n' "$1"; }
@@ -94,30 +99,30 @@ $(cat "$KEY.pub")"
 
 deploy() {
     local repo branch domain name folder dir type domains alias_line="" docroot
-    repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 70) || return 0
+    repo=$(wt --inputbox "Git repo URL (SSH):\ngit@github.com:user/repo.git or git@bitbucket.org:user/repo.git" 10 "$W") || return 0
     [[ -n $repo ]] || { msg "Repo URL is required."; return 0; }
-    branch=$(wt --inputbox "Branch:" 8 60 main) || return 0
-    domain=$(wt --inputbox "Domain (example.com or app.example.com):" 8 60) || return 0
+    branch=$(wt --inputbox "Branch:" 8 "$W" main) || return 0
+    domain=$(wt --inputbox "Domain (example.com or app.example.com):" 8 "$W") || return 0
     domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
     valid_domain "$domain" || { msg "Invalid domain: $domain"; return 0; }
     [[ ! -e /etc/apache2/sites-available/$domain.conf ]] || { msg "Vhost already exists: /etc/apache2/sites-available/$domain.conf"; return 0; }
     name=$(basename "$repo" .git)
-    folder=$(wt --inputbox "Folder name in /var/www/html (leave empty for: $name):" 8 70) || return 0
+    folder=$(wt --inputbox "Folder name in /var/www/html (leave empty for: $name):" 8 "$W") || return 0
     folder=${folder:-$name}
     [[ $folder =~ ^[A-Za-z0-9._-]+$ && $folder != . && $folder != .. ]] || { msg "Invalid folder name: $folder"; return 0; }
     dir=/var/www/html/$folder
     [[ ! -e $dir ]] || { msg "Folder already exists: $dir"; return 0; }
-    type=$(wt --menu "What kind of application is this?" 12 60 2 \
+    type=$(wt --menu "What kind of application is this?" 12 "$W" 2 \
         laravel "Laravel application" \
         standalone "Plain PHP / HTML") || return 0
 
     local db_name="" db_user="" db_pass="" db_host="" db_line=""
     if [[ $type == laravel ]]; then
-        db_name=$(wt --inputbox "Database name (leave empty to skip database setup):" 8 70) || return 0
+        db_name=$(wt --inputbox "Database name (leave empty to skip database setup):" 8 "$W") || return 0
         if [[ -n $db_name ]]; then
-            db_user=$(wt --inputbox "Database username:" 8 60) || return 0
-            db_pass=$(wt --passwordbox "Database password:" 8 60) || return 0
-            db_host=$(wt --inputbox "Database host:" 8 60 127.0.0.1) || return 0
+            db_user=$(wt --inputbox "Database username:" 8 "$W") || return 0
+            db_pass=$(wt --passwordbox "Database password:" 8 "$W") || return 0
+            db_host=$(wt --inputbox "Database host:" 8 "$W" 127.0.0.1) || return 0
             db_line="
 Database: $db_name on $db_host (user $db_user)"
         else
@@ -138,7 +143,7 @@ Domain:  $domains
 Folder:  $dir
 Type:    $type$db_line
 
-Go ahead?" 15 76 || return 0
+Go ahead?" 15 "$W" || return 0
 
     trap on_error ERR
 
@@ -185,7 +190,7 @@ Go ahead?" 15 76 || return 0
     if [[ $type == laravel ]]; then
         chgrp -R www-data "$dir/storage" "$dir/bootstrap/cache"
         chmod -R g+w "$dir/storage" "$dir/bootstrap/cache"
-        if wt --yesno "Edit .env now?" 8 40; then "${EDITOR:-nano}" "$dir/.env"; fi
+        if wt --yesno "Edit .env now?" 8 "$W"; then "${EDITOR:-nano}" "$dir/.env"; fi
     fi
 
     step "Apache vhost"
@@ -211,7 +216,7 @@ EOF
 
     trap - ERR
     local url="http://$domain" ssl_note="SSL: skipped"
-    if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 60; then
+    if wt --yesno "Does DNS for $domains point to this server?\n\nRun certbot now?" 10 "$W"; then
         if issue_cert "/etc/apache2/sites-available/$domain.conf"; then
             url="https://$domain" ssl_note="SSL: installed"
         else
@@ -254,10 +259,10 @@ add_cert() {
         items+=("$(basename "$conf")" "$name")
     done
     ((${#items[@]})) || { msg "Every enabled site already has a certificate."; return 0; }
-    conf=$(wt --menu "Add SSL certificate for which site?" 20 70 10 "${items[@]}") || return 0
+    conf=$(wt --menu "Add SSL certificate for which site?" 22 "$W" 14 "${items[@]}") || return 0
     conf=/etc/apache2/sites-enabled/$conf
     name=$(awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$conf")
-    wt --yesno "Issue an SSL certificate for:\n$name\n\nDNS must already point to this server. Continue?" 12 70 || return 0
+    wt --yesno "Issue an SSL certificate for:\n$name\n\nDNS must already point to this server. Continue?" 12 "$W" || return 0
     if issue_cert "$conf"; then
         msg "SSL certificate installed for:\n$name"
     else
@@ -282,17 +287,17 @@ certs() {
             name=$(basename "$d")
             items+=("$name" "expires in $(cert_days_left "$name") days")
         done
-        name=$(wt --menu "SSL certificates:" 20 70 10 "${items[@]}") || return 0
+        name=$(wt --menu "SSL certificates:" 22 "$W" 14 "${items[@]}") || return 0
         [[ $name == +add ]] && { add_cert; continue; }
 
         domains=$(openssl x509 -noout -ext subjectAltName -in "$LIVE/$name/cert.pem" | grep -o 'DNS:[^,]*' | cut -d: -f2 | tr '\n' ' ')
-        action=$(wt --menu "Certificate: $name\nDomains: $domains\nExpires in $(cert_days_left "$name") days" 14 70 2 \
+        action=$(wt --menu "Certificate: $name\nDomains: $domains\nExpires in $(cert_days_left "$name") days" 14 "$W" 2 \
             renew "Renew now" \
             delete "Delete certificate") || continue
 
         trap on_error ERR
         if [[ $action == renew ]]; then
-            wt --yesno "Renew the certificate for $name now?\n\nDomains: $domains" 10 70 || { trap - ERR; continue; }
+            wt --yesno "Renew the certificate for $name now?\n\nDomains: $domains" 10 "$W" || { trap - ERR; continue; }
             step "Renew $name"
             certbot renew --cert-name "$name" --force-renewal
             systemctl reload apache2
@@ -300,7 +305,7 @@ certs() {
         else
             # Apache won't start while an enabled vhost points at deleted cert files, so disable those first.
             ssl_confs=$(grep -lF "$LIVE/$name/" /etc/apache2/sites-enabled/* 2>/dev/null || true)
-            wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 76 || { trap - ERR; continue; }
+            wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 "$W" || { trap - ERR; continue; }
             step "Delete $name"
             for conf in $ssl_confs; do
                 a2dissite -q "$(basename "$conf" .conf)"
@@ -344,6 +349,64 @@ self_update() {
     rm -f "$tmp"
 }
 
+vhost_names() {
+    awk '$1 == "ServerName" || $1 == "ServerAlias" { for (i = 2; i <= NF; i++) printf "%s ", $i }' "$1"
+}
+
+find_site() {
+    local q conf names items=()
+    q=$(wt --inputbox "Search domain or subdomain (part of the name is enough):" 8 "$W") || return 0
+    q=$(printf '%s' "$q" | tr '[:upper:]' '[:lower:]')
+    [[ -n $q ]] || return 0
+    for conf in /etc/apache2/sites-available/*.conf; do
+        [[ $conf == *-le-ssl.conf ]] && continue
+        names=$(vhost_names "$conf")
+        [[ $names == *"$q"* ]] && items+=("$(basename "$conf" .conf)" "$names")
+    done
+    ((${#items[@]})) || { msg "No vhost matches: $q"; return 0; }
+    conf=$(wt --menu "Sites matching \"$q\":" 22 "$W" 14 "${items[@]}") || return 0
+    site_info "/etc/apache2/sites-available/$conf.conf"
+}
+
+site_info() {
+    local conf=$1 base server enabled ssl_conf cert_dir docroot folder type git_info cert_info
+    base=$(basename "$conf" .conf)
+    server=$(awk '$1 == "ServerName" { print $2; exit }' "$conf")
+    enabled=no; [[ -e /etc/apache2/sites-enabled/$base.conf ]] && enabled=yes
+    docroot=$(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")
+    folder=$docroot type=standalone
+    if [[ $docroot == */public && -f ${docroot%/public}/artisan ]]; then folder=${docroot%/public} type=laravel; fi
+
+    git_info="not a git repo"
+    if [[ -d $folder/.git ]]; then
+        # safe.directory: root reading a repo owned by another user
+        git_info="$(git -c safe.directory='*' -C "$folder" remote get-url origin 2>/dev/null || echo "no origin")
+Branch:   $(git -c safe.directory='*' -C "$folder" rev-parse --abbrev-ref HEAD 2>/dev/null)
+Last:     $(git -c safe.directory='*' -C "$folder" log -1 --format='%h %s (%cr)' 2>/dev/null)"
+    fi
+
+    ssl_conf=/etc/apache2/sites-available/$base-le-ssl.conf
+    if [[ -f $ssl_conf ]]; then
+        cert_dir=$(awk '$1 == "SSLCertificateFile" { print $2; exit }' "$ssl_conf")
+        cert_dir=$(dirname "$cert_dir")
+    else
+        ssl_conf="none" cert_dir=$LIVE/$server
+    fi
+    cert_info="none"
+    [[ -f $cert_dir/cert.pem ]] && cert_info="$(basename "$cert_dir"), expires in $(cert_days_left "$(basename "$cert_dir")") days"
+
+    msg "Domains:  $(vhost_names "$conf")
+Type:     $type
+
+Vhost:    $conf (enabled: $enabled)
+SSL vhost: $ssl_conf
+Cert:     $cert_info
+
+Folder:   $folder
+Docroot:  $docroot
+Repo:     $git_info"
+}
+
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
@@ -355,16 +418,18 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 15 60 4 \
+        choice=$(wt --menu "Choose an option:" 16 "$W" 5 \
             1 "Deploy new site" \
-            2 "SSL certificates" \
-            3 "SSH key for GitHub/Bitbucket" \
-            4 "Exit") || exit 0
+            2 "Find site (vhost, SSL, folder)" \
+            3 "SSL certificates" \
+            4 "SSH key for GitHub/Bitbucket" \
+            5 "Exit") || exit 0
         case $choice in
             1) deploy ;;
-            2) certs ;;
-            3) ssh_key ;;
-            4) exit 0 ;;
+            2) find_site ;;
+            3) certs ;;
+            4) ssh_key ;;
+            5) exit 0 ;;
         esac
     done
 }
