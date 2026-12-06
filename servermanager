@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.11.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.12.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -93,6 +93,8 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
         && $(get_ini "$f" post_max_size) == 64M && $(get_ini "$f" upload_max_filesize) == 2M ]] \
         || { echo "FAIL: set_ini"; cat "$f"; exit 1; }
     rm -f "$f"
+    [[ $(fpm_service /etc/php/8.4/fpm/php.ini) == php8.4-fpm && $(fpm_service /etc/php.ini) == php-fpm \
+        && -z $(fpm_service /etc/php/8.3/apache2/php.ini) ]] || { echo "FAIL: fpm_service"; exit 1; }
     for d in example.com example.com.my example.co.uk; do is_base_domain "$d" || { echo "FAIL: $d should be base"; exit 1; }; done
     for d in app.example.com app.example.com.my a.b.example.com; do ! is_base_domain "$d" || { echo "FAIL: $d should be subdomain"; exit 1; }; done
     for d in example.com app.example.com.my; do valid_domain "$d" || { echo "FAIL: $d should be valid"; exit 1; }; done
@@ -469,29 +471,115 @@ self_update() {
     rm -f "$tmp"
 }
 
-# php.ini PHP uses under Apache. Debian: mod_php's (not the CLI one), from the enabled php module, else the
-# newest installed. RHEL: /etc/php.ini, shared by CLI and php-fpm.
-php_ini() {
-    local load v
-    [[ $OS == rhel ]] && { [[ -f /etc/php.ini ]] && echo /etc/php.ini; return 0; }
-    for load in /etc/apache2/mods-enabled/php*.load; do
-        [[ -e $load ]] || continue
-        v=$(basename "$load" .load); v=${v#php}
-        [[ -f /etc/php/$v/apache2/php.ini ]] && { echo "/etc/php/$v/apache2/php.ini"; return; }
+# Browsershot (spatie/laravel-pdf): Node 20+, a global puppeteer and a Chrome it can find.
+# Chrome goes in the web user's home cache, where puppeteer looks by default when PHP runs as that user.
+# shortcut: processes running as another user (root, your SSH user) won't find it; use ->setChromePath() there if needed.
+browsershot_todo() {
+    local web_cache=$1 node_major
+    node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
+    [[ -n $node_major ]] || echo "install Node.js 22 (NodeSource)"
+    [[ -z $node_major || $node_major -ge 20 ]] || echo "upgrade Node.js $node_major -> 22 (NodeSource; puppeteer needs 20+). Affects everything on this server that uses node."
+    [[ -d "$(npm root -g 2>/dev/null || echo /none)/puppeteer" ]] || echo "npm install -g puppeteer"
+    [[ -d $web_cache/chrome ]] || echo "Chrome for puppeteer in $web_cache"
+    return 0
+}
+
+browsershot() {
+    local web_cache todo node_major pptr
+    web_cache="$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer"
+    todo=$(browsershot_todo "$web_cache")
+    if [[ -z $todo ]]; then
+        msg "Browsershot is installed.\n\nNode:      $(node -v)\nPuppeteer: $(npm root -g)/puppeteer\nChrome:    $web_cache"
+        return 0
+    fi
+    wt --yesno "Install Browsershot (PDF with spatie/laravel-pdf)? This will:\n\n- ${todo//$'\n'/$'\n'- }" 16 "$W" || return 0
+
+    trap on_error ERR
+    node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
+    if [[ -z $node_major || $node_major -lt 20 ]]; then
+        step "Install Node.js 22"
+        if [[ $OS == debian ]]; then
+            curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+            apt-get install -y nodejs
+        else
+            curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
+            dnf install -y nodejs
+        fi
+    fi
+    if [[ ! -d "$(npm root -g)/puppeteer" ]]; then
+        step "npm install -g puppeteer"
+        PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
+    fi
+    # Run this npm's own puppeteer: an older one in another prefix may come first in PATH.
+    pptr="$(npm prefix -g)/bin/puppeteer"
+    if [[ ! -d $web_cache/chrome ]]; then
+        step "Install Chrome for puppeteer"
+        if [[ $OS == debian ]]; then
+            PUPPETEER_CACHE_DIR=$web_cache "$pptr" browsers install chrome --install-deps
+        else
+            # puppeteer's --install-deps only knows apt, so install Chrome's libraries with dnf.
+            dnf install -y alsa-lib atk at-spi2-atk cups-libs gtk3 libdrm libXcomposite libXdamage \
+                libXrandr libXScrnSaver libXtst libxkbcommon mesa-libgbm nss pango
+            PUPPETEER_CACHE_DIR=$web_cache "$pptr" browsers install chrome
+        fi
+        chown -R "$WEB_USER": "$(dirname "$web_cache")"
+    fi
+    trap - ERR
+    msg "Browsershot installed.\n\nNode: $(node -v)\nChrome: $web_cache"
+}
+
+plugins() {
+    local choice state
+    while true; do
+        state="not installed"
+        [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
+        choice=$(wt --menu "Plugins / libraries:" 12 "$W" 1 \
+            browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)") || return 0
+        case $choice in
+            browsershot) browsershot ;;
+        esac
     done
-    find /etc/php -path '*/apache2/php.ini' 2>/dev/null | sort -V | tail -1 || true
+}
+
+# php.ini PHP uses under Apache (never the CLI one).
+# Debian: mod_php (enabled php*.load) -> /etc/php/<v>/apache2/php.ini; PHP-FPM (enabled php<v>-fpm.conf)
+# -> /etc/php/<v>/fpm/php.ini; otherwise the newest of either. RHEL: /etc/php.ini, shared by CLI and php-fpm.
+php_ini() {
+    local f v
+    [[ $OS == rhel ]] && { [[ -f /etc/php.ini ]] && echo /etc/php.ini; return 0; }
+    for f in /etc/apache2/mods-enabled/php*.load; do
+        [[ -e $f ]] || continue
+        v=$(basename "$f" .load); v=${v#php}
+        [[ -f /etc/php/$v/apache2/php.ini ]] && { echo "/etc/php/$v/apache2/php.ini"; return 0; }
+    done
+    for f in /etc/apache2/conf-enabled/php*-fpm.conf; do
+        [[ -e $f ]] || continue
+        v=$(basename "$f" -fpm.conf); v=${v#php}
+        [[ -f /etc/php/$v/fpm/php.ini ]] && { echo "/etc/php/$v/fpm/php.ini"; return 0; }
+    done
+    find /etc/php \( -path '*/apache2/php.ini' -o -path '*/fpm/php.ini' \) 2>/dev/null | sort -V | tail -1 || true
+}
+
+# PHP-FPM service that reads this php.ini (it only reads it at start), or nothing for mod_php.
+fpm_service() {
+    local v
+    case $1 in
+        /etc/php.ini) echo php-fpm ;;
+        /etc/php/*/fpm/php.ini) v=${1#/etc/php/}; echo "php${v%%/*}-fpm" ;;
+    esac
 }
 
 php_settings() {
-    local ini key items val pattern hint
+    local ini key items val pattern hint fpm
     ini=$(php_ini)
-    [[ -n $ini ]] || { msg "No php.ini for Apache found (Debian: /etc/php/*/apache2/php.ini, RHEL: /etc/php.ini)."; return 0; }
+    [[ -n $ini ]] || { msg "No php.ini for Apache found (Debian: /etc/php/*/apache2 or fpm/php.ini, RHEL: /etc/php.ini)."; return 0; }
     while true; do
         items=()
         for key in upload_max_filesize post_max_size memory_limit max_execution_time; do
             items+=("$key" "$(get_ini "$ini" "$key")")
         done
-        key=$(wt --menu "PHP settings for Apache\n$ini" 15 "$W" 4 "${items[@]}") || return 0
+        fpm=$(fpm_service "$ini")
+        key=$(wt --menu "PHP settings for Apache${fpm:+ ($fpm)}\n$ini" 15 "$W" 4 "${items[@]}") || return 0
         case $key in
             max_execution_time) pattern='^[0-9]+$' hint="Seconds, 0 = no limit. Example: 300" ;;
             memory_limit) pattern='^(-1|[0-9]+[KMG]?)$' hint="Size like 512M or 1G, -1 = no limit" ;;
@@ -503,11 +591,14 @@ php_settings() {
         # One untouched copy of the original, kept the first time servermanager edits this file.
         [[ -f $ini.servermanager.bak ]] || cp "$ini" "$ini.servermanager.bak"
         set_ini "$ini" "$key" "$val"
+        fpm=$(fpm_service "$ini")
+        if [[ -n $fpm ]] && systemctl is-active --quiet "$fpm"; then
+            step "Restart $fpm"
+            systemctl restart "$fpm" || true
+        fi
         step "Reload Apache"
-        # php-fpm (RHEL default) reads php.ini only at start.
-        if systemctl is-active --quiet php-fpm; then systemctl restart php-fpm || true; fi
         if apache_reload; then
-            msg "$key = $val\n\nApache reloaded."
+            msg "$key = $val\n\n${fpm:+$fpm restarted, }Apache reloaded."
         else
             msg "$key = $val saved, but Apache didn't reload. See the terminal output."
         fi
@@ -643,22 +734,24 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 18 "$W" 7 \
+        choice=$(wt --menu "Choose an option:" 19 "$W" 8 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             5 "PHP settings (upload, memory, timeout)" \
-            6 "SSH key for GitHub/Bitbucket" \
-            7 "Exit") || exit 0
+            6 "Plugins / libraries (Browsershot)" \
+            7 "SSH key for GitHub/Bitbucket" \
+            8 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
             5) php_settings ;;
-            6) ssh_key ;;
-            7) exit 0 ;;
+            6) plugins ;;
+            7) ssh_key ;;
+            8) exit 0 ;;
         esac
     done
 }

@@ -8,11 +8,11 @@ A terminal UI for Apache servers on Ubuntu/Debian and AlmaLinux/Rocky/RHEL 8+: c
 curl -fsSL https://raw.githubusercontent.com/muhdazrain/servermanager/main/install.sh | sudo bash
 ```
 
-This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer) and puts `servermanager` in `/usr/local/bin`. It then asks whether to set up Browsershot for PDFs (Node.js 22, Puppeteer and Chrome); Node older than 20 is upgraded, since Puppeteer needs 20+.
+This installs whatever is missing (whiptail, git, Apache, certbot, PHP, composer) and puts `servermanager` in `/usr/local/bin`.
 
 On AlmaLinux/RHEL it uses dnf: certbot comes from EPEL, PHP 8.2 from the dnf module with php-fpm, composer from getcomposer.org (checksum verified). It also starts httpd, opens http/https in firewalld if it runs, and turns on the SELinux booleans `httpd_can_network_connect` and `httpd_can_network_connect_db`.
 
-PDF (spatie/laravel-pdf, Browsershot): Puppeteer is installed globally and Chrome is installed in www-data's home (`/var/www/.cache/puppeteer`), so PDFs work from web requests and from queue workers running as www-data, with no app config. Code running as another user (root, your SSH user) needs `->setChromePath()`.
+PDF (spatie/laravel-pdf, Browsershot), set up from **Plugins / libraries**: Puppeteer is installed globally and Chrome is installed in www-data's home (`/var/www/.cache/puppeteer`), so PDFs work from web requests and from queue workers running as www-data, with no app config. Code running as another user (root, your SSH user) needs `->setChromePath()`.
 
 servermanager updates itself: each time it starts, it reads `VERSION` from the latest script on GitHub and, if that version is newer than the installed one (shown in the title bar), replaces itself, restarts and shows "servermanager updated: vOLD -> vNEW". If it can't reach GitHub, it starts the installed version. New dependencies still need the install command above.
 
@@ -27,7 +27,8 @@ servermanager
 3. **Find site**: type part of a domain to list matching vhosts. Pick one to see its domains, vhost and SSL vhost files, certificate expiry, folder, app type and git repo, branch and last commit.
 4. **Sites**: lists every vhost file in `/etc/apache2/sites-available` marked `[enabled]` or `[disabled]` (a certbot SSL vhost shows as "+ SSL" and goes along with its site). Enabled sites can be disabled. Disabled sites can be enabled (undone automatically if the Apache config test fails) or have their vhost file deleted. Each change asks for confirmation; the site folder and certificate are never touched.
 5. **SSL certificates** lists every certificate with its days left. **Add certificate for a site** picks an enabled site without a certificate and runs certbot for its domains (asks for confirmation first). Pick a certificate to force-renew it now or delete it; both ask for confirmation first. A certificate issued another way (for example Cloudflare DNS) is re-issued with Apache HTTP validation, which its future renewals then use too. Deleting also disables the site's SSL vhost and certbot's http->https redirect, so the site falls back to plain http.
-6. **PHP settings**: shows and edits `upload_max_filesize`, `post_max_size`, `memory_limit` and `max_execution_time` in Apache's php.ini (Debian: `/etc/php/<version>/apache2/php.ini`, not the CLI one; RHEL: `/etc/php.ini`), then reloads Apache. The first edit keeps a copy of the original as `php.ini.servermanager.bak`.
+6. **PHP settings**: shows and edits `upload_max_filesize`, `post_max_size`, `memory_limit` and `max_execution_time` in Apache's php.ini (Debian: `/etc/php/<version>/apache2/php.ini` for mod_php or `/etc/php/<version>/fpm/php.ini` for PHP-FPM, never the CLI one; RHEL: `/etc/php.ini`), restarts PHP-FPM when that's in use, then reloads Apache. The first edit keeps a copy of the original as `php.ini.servermanager.bak`.
+7. **Plugins / libraries**: **Browsershot** (PDF for spatie/laravel-pdf) shows whether it's installed. If not, it lists what it would do and asks first: install Node.js 22 (or upgrade Node older than 20, which Puppeteer needs), `npm install -g puppeteer`, and Chrome with its system libraries.
 
 AlmaLinux/RHEL differences:
 - Vhosts live in `/etc/httpd/conf.d/`. A disabled site is renamed to `<site>.conf.disabled`.

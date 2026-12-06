@@ -8,9 +8,9 @@ REPO="muhdazrain/servermanager"
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo bash install.sh"; exit 1; }
 
 if command -v apt-get >/dev/null; then
-    OS=debian WEB_USER=www-data
+    OS=debian
 elif command -v dnf >/dev/null; then
-    OS=rhel WEB_USER=apache
+    OS=rhel
 else
     echo "Unsupported system: needs apt-get (Debian/Ubuntu) or dnf (AlmaLinux/Rocky/RHEL)."; exit 1
 fi
@@ -107,58 +107,6 @@ else
         setsebool -P httpd_can_network_connect 1
         setsebool -P httpd_can_network_connect_db 1
     fi
-fi
-
-# Browsershot (spatie/laravel-pdf): Node 20+, a global puppeteer and a Chrome it can find. Optional, asked first.
-# Chrome goes in the web user's home cache, where puppeteer looks by default when PHP runs as that user.
-# shortcut: processes running as another user (root, your SSH user) won't find it; use ->setChromePath() there if needed.
-web_cache="$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer"
-node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
-todo=()
-[[ -n $node_major ]] || todo+=("install Node.js 22 (NodeSource)")
-[[ -z $node_major || $node_major -ge 20 ]] || todo+=("upgrade Node.js $node_major -> 22 (NodeSource; puppeteer needs 20+)")
-[[ -d "$(npm root -g 2>/dev/null || echo /none)/puppeteer" ]] || todo+=("npm install -g puppeteer")
-[[ -d $web_cache/chrome ]] || todo+=("Chrome for puppeteer in $web_cache")
-
-if ((${#todo[@]})); then
-    echo
-    echo "Browsershot (PDF with spatie/laravel-pdf) is not fully set up. Installing it would:"
-    printf '  - %s\n' "${todo[@]}"
-    # stdin is the script itself when piped through curl, so ask on the terminal.
-    answer=n
-    if ! read -r -p "Install Browsershot? [Y/n] " answer 2>/dev/null </dev/tty; then
-        answer=n
-        echo "No terminal to ask on, skipping Browsershot. Re-run the install command in a terminal to add it."
-    fi
-    if [[ ${answer:-y} =~ ^[Yy] ]]; then
-        if [[ -z $node_major || $node_major -lt 20 ]]; then
-            if [[ $OS == debian ]]; then
-                curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-                apt-get install -y nodejs
-            else
-                curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
-                dnf install -y nodejs
-            fi
-        fi
-        [[ -d "$(npm root -g)/puppeteer" ]] || PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
-        # Run this npm's own puppeteer: an older one in another prefix may come first in PATH.
-        pptr="$(npm prefix -g)/bin/puppeteer"
-        if [[ ! -d $web_cache/chrome ]]; then
-            if [[ $OS == debian ]]; then
-                PUPPETEER_CACHE_DIR=$web_cache "$pptr" browsers install chrome --install-deps
-            else
-                # puppeteer's --install-deps only knows apt, so install Chrome's libraries with dnf.
-                dnf install -y alsa-lib atk at-spi2-atk cups-libs gtk3 libdrm libXcomposite libXdamage \
-                    libXrandr libXScrnSaver libXtst libxkbcommon mesa-libgbm nss pango
-                PUPPETEER_CACHE_DIR=$web_cache "$pptr" browsers install chrome
-            fi
-            chown -R "$WEB_USER": "$(dirname "$web_cache")"
-        fi
-    else
-        echo "Skipped Browsershot."
-    fi
-else
-    echo "  present:  Browsershot (Node $node_major, puppeteer, Chrome)"
 fi
 
 # BASH_SOURCE is empty when piped through curl, so only then download.
