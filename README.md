@@ -39,7 +39,7 @@ Notes:
 - **Clone fails with "Permission denied (publickey)"**: the server's SSH key isn't added to GitHub/Bitbucket yet.
 - **"Vhost already exists"**: that domain is already set up in `/etc/apache2/sites-available/`.
 - **certbot skipped or failed**: the site still works over http. Once DNS is ready, use **SSL certificates > Add certificate for a site**.
-- **Renewal fails with "Missing properties in credentials configuration file .../cloudflare.ini"**: the certificate uses Cloudflare DNS validation and the token is missing. Use **Cloudflare DNS > Set API token**, then **Test renewal**.
+- **Renewal fails with "Missing properties in credentials configuration file .../cloudflare.ini"**: the certificate uses Cloudflare DNS validation and the token is missing. Use **Cloudflare DNS > Set API token**, then **Test renewal**. On Ubuntu 20.04 the apt Cloudflare plugin (0.39) can't use tokens; servermanager offers to switch certbot to the snap version, keeping all certificates.
 - **PDF (Browsershot) can't find Chrome**: it only works when PHP runs as www-data (web requests, queue workers as www-data). For other users, use `->setChromePath()`.
 
 ## Releasing

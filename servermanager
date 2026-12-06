@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.4.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.5.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -287,10 +287,48 @@ cloudflare() {
             add "Add certificate for a site via Cloudflare DNS") || return 0
         case $action in
             token) cf_token ;;
-            test) cf_test ;;
-            add) [[ -s $CF_INI ]] || { msg "Set the API token first."; continue; }; add_cert cloudflare ;;
+            test) ensure_cf_plugin && cf_test ;;
+            add) [[ -s $CF_INI ]] || { msg "Set the API token first."; continue; }
+                ensure_cf_plugin && add_cert cloudflare ;;
         esac
     done
+}
+
+# Make sure certbot has a Cloudflare plugin that understands API tokens (1.1+).
+# Ubuntu 20.04's apt plugin is 0.39 (email + global key only), so offer the snap certbot there.
+# Runs in a || context where set -e is off, so every step checks its own result.
+ensure_cf_plugin() {
+    local v
+    if [[ -x /snap/bin/certbot ]]; then
+        snap list certbot-dns-cloudflare >/dev/null 2>&1 && return 0
+        step "Install snap certbot-dns-cloudflare"
+        snap set certbot trust-plugin-with-root=ok && snap install certbot-dns-cloudflare && return 0
+        msg "Installing certbot-dns-cloudflare (snap) failed. See the terminal output."; return 1
+    fi
+    v=$(dpkg-query -W -f='${Version}' python3-certbot-dns-cloudflare 2>/dev/null || true)
+    if [[ -z $v ]]; then
+        step "Install certbot Cloudflare plugin"
+        apt-get install -y python3-certbot-dns-cloudflare || { msg "Installing the Cloudflare plugin failed."; return 1; }
+        v=$(dpkg-query -W -f='${Version}' python3-certbot-dns-cloudflare)
+    fi
+    dpkg --compare-versions "$v" ge 1.1 && return 0
+    wt --yesno "The certbot Cloudflare plugin here is version $v, too old for API tokens (needs 1.1+).
+
+Switch certbot to the snap version? This:
+- removes the apt certbot packages
+- installs snap certbot (includes the Apache plugin) and certbot-dns-cloudflare
+- keeps all certificates and renewal settings in /etc/letsencrypt
+- snap certbot renews automatically with its own timer" 16 "$W" || return 1
+    step "Switch certbot to snap"
+    if ! { { command -v snap >/dev/null || apt-get install -y snapd; } \
+        && apt-get remove -y certbot python3-certbot-apache python3-certbot-dns-cloudflare \
+        && snap install --classic certbot \
+        && ln -sf /snap/bin/certbot /usr/bin/certbot \
+        && snap set certbot trust-plugin-with-root=ok \
+        && snap install certbot-dns-cloudflare; }; then
+        msg "Switching certbot to snap failed. See the terminal output."; return 1
+    fi
+    msg "certbot now runs from snap with the Cloudflare plugin."
 }
 
 # True when Cloudflare reports the token active. Header goes via stdin so the token isn't in the process list.
@@ -318,10 +356,7 @@ cf_token() {
     if [[ -s $CF_INI ]]; then
         wt --defaultno --yesno "$CF_INI already exists.\n\nReplace it with this token?" 10 "$W" || return 0
     fi
-    if ! dpkg -s python3-certbot-dns-cloudflare >/dev/null 2>&1; then
-        step "Install certbot Cloudflare plugin"
-        apt-get install -y python3-certbot-dns-cloudflare
-    fi
+    ensure_cf_plugin || return 0
     mkdir -p "$(dirname "$CF_INI")" && chmod 700 "$(dirname "$CF_INI")"
     (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$token" >"$CF_INI")
     chmod 600 "$CF_INI"
