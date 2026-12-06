@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.8.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.9.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -278,6 +278,30 @@ cert_days_left() {
     echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
 }
 
+# Force-renew one certificate. Certificates issued another way (e.g. Cloudflare DNS) are
+# re-issued with Apache HTTP validation, which also switches their future renewals to it.
+renew_cert() {
+    local name=$1 domains=$2 auth d args=()
+    auth=$(awk -F' *= *' '$1 == "authenticator" { print $2 }' "/etc/letsencrypt/renewal/$name.conf" 2>/dev/null)
+    if [[ -n $auth && $auth != apache ]]; then
+        wt --yesno "$name was issued with \"$auth\" validation, which servermanager doesn't use.
+
+Renew it with Apache HTTP validation instead? Future renewals then use Apache too.
+DNS for these domains must point to this server, port 80 open:
+$domains" 14 "$W" || return 0
+        for d in $domains; do args+=(-d "$d"); done
+        step "Re-issue $name with Apache validation"
+        certbot --apache --cert-name "$name" "${args[@]}" --force-renewal \
+            || { msg "certbot failed. See the terminal output."; return 0; }
+    else
+        wt --yesno "Force-renew the certificate for $name now?\n\nDomains: $domains" 10 "$W" || return 0
+        step "Renew $name"
+        certbot renew --cert-name "$name" --force-renewal || { msg "certbot failed. See the terminal output."; return 0; }
+    fi
+    systemctl reload apache2 || true
+    msg "Renewed $name. Expires in $(cert_days_left "$name") days."
+}
+
 certs() {
     local items=() d name action domains ssl_confs conf
     while true; do
@@ -295,29 +319,26 @@ certs() {
             renew "Renew now" \
             delete "Delete certificate") || continue
 
-        trap on_error ERR
         if [[ $action == renew ]]; then
-            wt --yesno "Renew the certificate for $name now?\n\nDomains: $domains" 10 "$W" || { trap - ERR; continue; }
-            step "Renew $name"
-            certbot renew --cert-name "$name" --force-renewal
-            systemctl reload apache2
-            msg "Renewed $name. Expires in $(cert_days_left "$name") days."
-        else
-            # Apache won't start while an enabled vhost points at deleted cert files, so disable those first.
-            ssl_confs=$(grep -lF "$LIVE/$name/" /etc/apache2/sites-enabled/* 2>/dev/null || true)
-            wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 "$W" || { trap - ERR; continue; }
-            step "Delete $name"
-            for conf in $ssl_confs; do
-                a2dissite -q "$(basename "$conf" .conf)"
-                # Remove the redirect certbot added to the matching http vhost (<site>.conf for <site>-le-ssl.conf).
-                conf=/etc/apache2/sites-available/$(basename "$conf" -le-ssl.conf).conf
-                [[ ! -f $conf ]] || sed -i '/RewriteCond %{SERVER_NAME} =/d; /RewriteRule \^ https:\/\/%{SERVER_NAME}/d' "$conf"
-            done
-            certbot delete --cert-name "$name" --non-interactive
-            apache2ctl configtest
-            systemctl reload apache2
-            msg "Deleted $name. The site now serves http only."
+            renew_cert "$name" "$domains"
+            continue
         fi
+
+        trap on_error ERR
+        # Apache won't start while an enabled vhost points at deleted cert files, so disable those first.
+        ssl_confs=$(grep -lF "$LIVE/$name/" /etc/apache2/sites-enabled/* 2>/dev/null || true)
+        wt --defaultno --yesno "Delete the certificate for $name?\n\nDomains: $domains\n\nThis also disables these SSL vhosts and removes certbot's http->https redirect, so the site serves plain http:\n${ssl_confs:-(none)}\n\nThis can't be undone (you can issue a new certificate with certbot)." 18 "$W" || { trap - ERR; continue; }
+        step "Delete $name"
+        for conf in $ssl_confs; do
+            a2dissite -q "$(basename "$conf" .conf)"
+            # Remove the redirect certbot added to the matching http vhost (<site>.conf for <site>-le-ssl.conf).
+            conf=/etc/apache2/sites-available/$(basename "$conf" -le-ssl.conf).conf
+            [[ ! -f $conf ]] || sed -i '/RewriteCond %{SERVER_NAME} =/d; /RewriteRule \^ https:\/\/%{SERVER_NAME}/d' "$conf"
+        done
+        certbot delete --cert-name "$name" --non-interactive
+        apache2ctl configtest
+        systemctl reload apache2
+        msg "Deleted $name. The site now serves http only."
         trap - ERR
     done
 }
