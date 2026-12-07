@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.17.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.17.2"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -538,6 +538,8 @@ browsershot_todo() {
 install_node22() {
     step "Install Node.js 22"
     if [[ $OS == debian ]]; then
+        # A PPA that changed its Label (e.g. ondrej/php, now "deprecated") makes every apt update fail until accepted.
+        apt-get update --allow-releaseinfo-change
         curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
         apt-get install -y nodejs
     else

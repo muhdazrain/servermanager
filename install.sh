@@ -66,7 +66,7 @@ fi
 if ((${#missing[@]})); then
     if [[ $OS == debian ]]; then
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update
+        apt-get update --allow-releaseinfo-change
         apt-get install -y "${missing[@]}"
     else
         # certbot and its Apache plugin come from EPEL.
