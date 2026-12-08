@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.18.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.19.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -683,7 +683,7 @@ php_ext_install() {
         # Stale lists (or an unaccepted PPA label change) hide php<v>-* packages.
         apt-get update --allow-releaseinfo-change || true
     else
-        cands=("php-pecl-$ext" "php-pecl-${ext}6" "php-pecl-${ext}5")
+        cands=("php-pecl-$ext" "php-pecl-${ext}6" "php-pecl-${ext}5" "php-$ext")
     fi
     for cand in "${cands[@]}"; do
         step "Install $cand"
@@ -759,13 +759,15 @@ cache_server() {
     msg "$name installed, service $svc: $(systemctl is-active "$svc" 2>/dev/null || true).\n\n$ext_note"
 }
 
-imagick_plugin() {
-    if php_has_ext imagick; then msg "The PHP imagick extension is already loaded."; return 0; fi
-    wt --yesno "Install Imagick? This will:\n\n- install the PHP imagick extension and the ImageMagick libraries it needs\n- restart PHP" 12 "$W" || return 0
-    if php_ext_install imagick; then
-        msg "PHP imagick extension installed."
+# PHP extension with no server of its own (gd, imagick).
+php_ext_plugin() {
+    local name=$1 ext=$2
+    if php_has_ext "$ext"; then msg "The PHP $ext extension is already loaded."; return 0; fi
+    wt --yesno "Install $name? This will:\n\n- install the PHP $ext extension and the libraries it needs\n- restart PHP" 12 "$W" || return 0
+    if php_ext_install "$ext"; then
+        msg "PHP $ext extension installed."
     else
-        msg "The PHP imagick extension couldn't be installed. See the terminal output."
+        msg "The PHP $ext extension couldn't be installed. See the terminal output."
     fi
 }
 
@@ -776,10 +778,11 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; command -v "$cmd" >/dev/null || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 17 "$W" 6 \
+        choice=$(wt --menu "Plugins / libraries:" 18 "$W" 7 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
             redis "Redis, cache and queues ($(command -v redis-server >/dev/null && echo installed || echo "not installed"))" \
             memcached "Memcached, cache ($(command -v memcached >/dev/null && echo installed || echo "not installed"))" \
+            gd "GD, PHP image processing ($(php_has_ext gd && echo installed || echo "not installed"))" \
             imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
             pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))") || return 0
@@ -787,7 +790,8 @@ plugins() {
             essentials) essentials ;;
             redis) cache_server Redis redis-server redis-server redis redis-server redis redis ;;
             memcached) cache_server Memcached memcached memcached memcached memcached memcached memcached ;;
-            imagick) imagick_plugin ;;
+            gd) php_ext_plugin GD gd ;;
+            imagick) php_ext_plugin Imagick imagick ;;
             browsershot) browsershot ;;
             pm2) pm2_plugin ;;
         esac
