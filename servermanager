@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.17.2"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.18.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -756,6 +756,16 @@ cache_server() {
     msg "$name installed, service $svc: $(systemctl is-active "$svc" 2>/dev/null || true).\n\n$ext_note"
 }
 
+imagick_plugin() {
+    if php_has_ext imagick; then msg "The PHP imagick extension is already loaded."; return 0; fi
+    wt --yesno "Install Imagick? This will:\n\n- install the PHP imagick extension and the ImageMagick libraries it needs\n- restart PHP" 12 "$W" || return 0
+    if php_ext_install imagick; then
+        msg "PHP imagick extension installed."
+    else
+        msg "The PHP imagick extension couldn't be installed. See the terminal output."
+    fi
+}
+
 plugins() {
     local choice state missing=0 line cmd
     while true; do
@@ -763,16 +773,18 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; command -v "$cmd" >/dev/null || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 16 "$W" 5 \
+        choice=$(wt --menu "Plugins / libraries:" 17 "$W" 6 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
             redis "Redis, cache and queues ($(command -v redis-server >/dev/null && echo installed || echo "not installed"))" \
             memcached "Memcached, cache ($(command -v memcached >/dev/null && echo installed || echo "not installed"))" \
+            imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
             pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))") || return 0
         case $choice in
             essentials) essentials ;;
             redis) cache_server Redis redis-server redis-server redis redis-server redis redis ;;
             memcached) cache_server Memcached memcached memcached memcached memcached memcached memcached ;;
+            imagick) imagick_plugin ;;
             browsershot) browsershot ;;
             pm2) pm2_plugin ;;
         esac
