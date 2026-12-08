@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.20.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.21.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -104,6 +104,11 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     fi
     for d in '0 3 * * * php x' '*/5 * * * * cd /a && b' '@daily /bin/true'; do valid_cron_line "$d" || { echo "FAIL: cron $d should be valid"; exit 1; }; done
     for d in '* * * *' 'hello world' '0 3 * * *'; do ! valid_cron_line "$d" || { echo "FAIL: cron $d should be invalid"; exit 1; }; done
+    f=$(mktemp)
+    printf '/dev/vda1 / ext4 defaults 0 1\n/swapfile none swap sw 0 0\n/swapfile2 none swap sw 0 0\n' >"$f"
+    [[ $(fstab_without_swap "$f") == "/dev/vda1 / ext4 defaults 0 1
+/swapfile2 none swap sw 0 0" ]] || { echo "FAIL: fstab_without_swap"; exit 1; }
+    rm -f "$f"
     echo "selftest OK"
 }
 
@@ -1165,6 +1170,64 @@ ai() {
     done
 }
 
+# --- Swap memory: only ever manages /swapfile ---
+SWAPFILE=/swapfile
+
+# fstab content without the swap file's line.
+fstab_without_swap() { S=$SWAPFILE awk '$1 != ENVIRON["S"]' "$1"; }
+
+swap_create() {
+    local gb free_gb
+    [[ ! -e $SWAPFILE ]] || { msg "$SWAPFILE already exists. Remove it first to change its size."; return 0; }
+    gb=$(wt --inputbox "Swap size in GB (1-32):" 8 "$W" 2) || return 0
+    [[ $gb =~ ^[1-9][0-9]?$ ]] && ((gb <= 32)) || { msg "Enter a whole number from 1 to 32."; return 0; }
+    free_gb=$(df -Pk / | awk 'NR == 2 { print int($4 / 1048576) }')
+    ((free_gb > gb)) || { msg "Not enough disk space: ${free_gb} GB free on /."; return 0; }
+    wt --yesno "Create a ${gb} GB swap file at $SWAPFILE, turn it on and add it to /etc/fstab so it stays after reboot?" 10 "$W" || return 0
+    step "Create ${gb} GB swap file"
+    # dd, not fallocate: swapon rejects files with holes on some filesystems.
+    if ! { (umask 077 && dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((gb * 1024)) status=progress) \
+        && mkswap "$SWAPFILE" && swapon "$SWAPFILE"; }; then
+        rm -f "$SWAPFILE"
+        msg "Creating swap failed, so $SWAPFILE was removed. Some VPS types don't allow swap. See the terminal output."
+        return 0
+    fi
+    [[ -e /etc/fstab.servermanager.bak ]] || cp -p /etc/fstab /etc/fstab.servermanager.bak
+    if ! awk -v s="$SWAPFILE" '$1 == s { found = 1 } END { exit !found }' /etc/fstab; then
+        [[ -z $(tail -c1 /etc/fstab) ]] || echo >>/etc/fstab
+        echo "$SWAPFILE none swap sw 0 0" >>/etc/fstab
+    fi
+    msg "Swap is on: ${gb} GB at $SWAPFILE."
+}
+
+swap_remove() {
+    local tmp
+    [[ -e $SWAPFILE ]] || { msg "No $SWAPFILE on this server. Other swap is left alone."; return 0; }
+    wt --defaultno --yesno "Turn off and delete $SWAPFILE, and remove it from /etc/fstab?" 10 "$W" || return 0
+    step "Remove swap file"
+    if swapon --show=NAME --noheadings | grep -x "$SWAPFILE" >/dev/null; then
+        swapoff "$SWAPFILE" || { msg "swapoff failed, probably not enough free RAM. Nothing was removed."; return 0; }
+    fi
+    [[ -e /etc/fstab.servermanager.bak ]] || cp -p /etc/fstab /etc/fstab.servermanager.bak
+    tmp=$(mktemp)
+    fstab_without_swap /etc/fstab >"$tmp" && cat "$tmp" >/etc/fstab
+    rm -f "$tmp" "$SWAPFILE"
+    msg "Swap file removed."
+}
+
+swap_menu() {
+    local choice
+    while true; do
+        choice=$(wt --menu "Swap memory\n\n$(free -h | awk 'NR == 1 { print "         total   used   free" } /^(Mem|Swap):/ { printf "%-6s %7s %6s %6s\n", $1, $2, $3, $4 }')" 16 "$W" 2 \
+            create "Add a swap file ($SWAPFILE)" \
+            remove "Remove the swap file") || return 0
+        case $choice in
+            create) swap_create ;;
+            remove) swap_remove ;;
+        esac
+    done
+}
+
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
@@ -1176,7 +1239,7 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 22 "$W" 11 \
+        choice=$(wt --menu "Choose an option:" 23 "$W" 12 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
@@ -1187,7 +1250,8 @@ main() {
             8 "SSH key for GitHub/Bitbucket" \
             9 "Crontab Manager (Laravel scheduler, custom jobs)" \
             10 "Ask AI (OpenRouter chatbot)" \
-            11 "Exit") || exit 0
+            11 "Swap memory (add, remove)" \
+            12 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -1199,7 +1263,8 @@ main() {
             8) ssh_key ;;
             9) crontab_manager ;;
             10) ai ;;
-            11) exit 0 ;;
+            11) swap_menu ;;
+            12) exit 0 ;;
         esac
     done
 }
