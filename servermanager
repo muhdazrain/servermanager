@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.18.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.18.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -680,12 +680,15 @@ php_ext_install() {
     php_has_ext "$ext" && return 0
     if [[ $OS == debian ]]; then
         cands=("php$v-$ext" "php-$ext")
+        # Stale lists (or an unaccepted PPA label change) hide php<v>-* packages.
+        apt-get update --allow-releaseinfo-change || true
     else
         cands=("php-pecl-$ext" "php-pecl-${ext}6" "php-pecl-${ext}5")
     fi
     for cand in "${cands[@]}"; do
         step "Install $cand"
-        if pkg_install "$cand"; then
+        # php-<ext> can install fine yet target another PHP version, so check it really loads.
+        if pkg_install "$cand" && php_has_ext "$ext"; then
             fpm=$(fpm_service "$(php_ini)")
             if [[ -n $fpm ]] && systemctl is-active --quiet "$fpm"; then systemctl restart "$fpm" || true; fi
             apache_reload || true
