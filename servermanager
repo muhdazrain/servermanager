@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.21.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.22.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -705,6 +705,7 @@ php_ext_install() {
 
 # "command debian-package rhel-package description"
 # php:<module> entries are PHP extensions; their package columns hold the extension name for php_ext_install.
+# npm:<package> entries are installed globally with npm (Node.js 22 first if there's no npm).
 ESSENTIALS=(
     "zip zip zip Create_zip_archives"
     "unzip unzip unzip Extract_zip_archives"
@@ -720,14 +721,19 @@ ESSENTIALS=(
     "nano nano nano Simple_text_editor"
     "crontab cron cronie Scheduled_tasks_(Laravel_scheduler)"
     "php:dom xml xml PHP_DOMDocument_(php-xml)"
+    "npm:pdf-lib pdf-lib pdf-lib Create_and_edit_PDFs_in_Node.js_(global_npm)"
 )
 
 essential_installed() {
-    if [[ $1 == php:* ]]; then php_has_ext "${1#php:}"; else command -v "$1" >/dev/null; fi
+    case $1 in
+        php:*) php_has_ext "${1#php:}" ;;
+        npm:*) command -v npm >/dev/null && [[ -d $(npm root -g)/${1#npm:} ]] ;;
+        *) command -v "$1" >/dev/null ;;
+    esac
 }
 
 essentials() {
-    local line cmd deb rhel desc items=() picked pkgs=() exts=() t pkg ok=1
+    local line cmd deb rhel desc items=() picked pkgs=() exts=() npms=() t pkg ok=1
     for line in "${ESSENTIALS[@]}"; do
         read -r cmd deb rhel desc <<<"$line"
         essential_installed "$cmd" && continue
@@ -742,7 +748,11 @@ essentials() {
             read -r cmd deb rhel desc <<<"$line"
             [[ $cmd == "$t" ]] || continue
             pkg=$([[ $OS == debian ]] && echo "$deb" || echo "$rhel")
-            if [[ $cmd == php:* ]]; then exts+=("$pkg"); else pkgs+=("$pkg"); fi
+            case $cmd in
+                php:*) exts+=("$pkg") ;;
+                npm:*) npms+=("$pkg") ;;
+                *) pkgs+=("$pkg") ;;
+            esac
         done
     done
     if ((${#pkgs[@]})); then
@@ -754,6 +764,11 @@ essentials() {
         fi
     fi
     for t in ${exts[@]+"${exts[@]}"}; do php_ext_install "$t" || ok=0; done
+    if ((${#npms[@]})); then
+        command -v npm >/dev/null || install_node22 || ok=0
+        step "npm install -g ${npms[*]}"
+        npm install -g "${npms[@]}" || ok=0
+    fi
     if ((ok)); then msg "Installed: ${picked}"; else msg "Install failed. See the terminal output."; fi
 }
 
@@ -1228,6 +1243,13 @@ swap_menu() {
     done
 }
 
+# Two-line summary shown above the main menu.
+server_summary() {
+    # shellcheck disable=SC1091
+    echo "OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
+    echo "CPU cores: $(nproc)   RAM: $(free -h | awk '/^Mem:/ { print $2 }')   Disk free: $(df -h / | awk 'NR == 2 { print $4 " of " $2 }')"
+}
+
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
@@ -1239,7 +1261,7 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "Choose an option:" 23 "$W" 12 \
+        choice=$(wt --menu "$(server_summary)" 23 "$W" 12 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
