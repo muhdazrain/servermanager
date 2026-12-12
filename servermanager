@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.22.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.23.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -588,6 +588,53 @@ browsershot() {
     msg "Browsershot installed.\n\nNode: $(node -v)\nChrome: $web_cache"
 }
 
+# Playwright (Node library, Chromium only). Browsers go to a shared folder so any user can run it with
+# PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright.
+PW_BROWSERS=/opt/ms-playwright
+
+playwright_todo() {
+    local node_major
+    node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
+    [[ -n $node_major ]] || echo "install Node.js 22 (NodeSource)"
+    [[ -z $node_major || $node_major -ge 20 ]] || echo "upgrade Node.js $node_major -> 22 (NodeSource; Playwright needs 20+). Affects everything on this server that uses node."
+    [[ -d "$(npm root -g 2>/dev/null || echo /none)/playwright" ]] || echo "npm install -g playwright"
+    compgen -G "$PW_BROWSERS/chromium-*" >/dev/null || echo "Chromium and its system libraries in $PW_BROWSERS"
+    return 0
+}
+
+playwright_plugin() {
+    local todo node_major pw
+    todo=$(playwright_todo)
+    if [[ -z $todo ]]; then
+        msg "Playwright is installed.\n\nNode:     $(node -v)\nPackage:  $(npm root -g)/playwright\nBrowsers: $PW_BROWSERS (Chromium)\n\nRun scripts with:\nNODE_PATH=\$(npm root -g) PLAYWRIGHT_BROWSERS_PATH=$PW_BROWSERS node script.js"
+        return 0
+    fi
+    wt --yesno "Install Playwright? This will:\n\n- ${todo//$'\n'/$'\n'- }" 16 "$W" || return 0
+
+    trap on_error ERR
+    node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
+    [[ -n $node_major && $node_major -ge 20 ]] || install_node22
+    if [[ ! -d "$(npm root -g)/playwright" ]]; then
+        step "npm install -g playwright"
+        npm install -g playwright
+    fi
+    pw="$(npm prefix -g)/bin/playwright"
+    if ! compgen -G "$PW_BROWSERS/chromium-*" >/dev/null; then
+        step "Install Chromium for Playwright"
+        if [[ $OS == debian ]]; then
+            PLAYWRIGHT_BROWSERS_PATH=$PW_BROWSERS "$pw" install --with-deps chromium
+        else
+            # playwright's --with-deps only knows apt, so install Chromium's libraries with dnf.
+            dnf install -y alsa-lib atk at-spi2-atk cups-libs gtk3 libdrm libXcomposite libXdamage \
+                libXrandr libXScrnSaver libXtst libxkbcommon mesa-libgbm nss pango
+            PLAYWRIGHT_BROWSERS_PATH=$PW_BROWSERS "$pw" install chromium
+        fi
+        chmod -R a+rX "$PW_BROWSERS"
+    fi
+    trap - ERR
+    msg "Playwright installed.\n\nNode:     $(node -v)\nBrowsers: $PW_BROWSERS (Chromium)\n\nRun scripts with:\nNODE_PATH=\$(npm root -g) PLAYWRIGHT_BROWSERS_PATH=$PW_BROWSERS node script.js"
+}
+
 # PM2 process manager for Node apps, started on boot as the user who ran servermanager.
 pm2_plugin() {
     local user home boot
@@ -721,6 +768,7 @@ ESSENTIALS=(
     "nano nano nano Simple_text_editor"
     "crontab cron cronie Scheduled_tasks_(Laravel_scheduler)"
     "php:dom xml xml PHP_DOMDocument_(php-xml)"
+    "php:redis redis redis PHP_redis_extension_(phpredis,_no_server)"
     "npm:pdf-lib pdf-lib pdf-lib Create_and_edit_PDFs_in_Node.js_(global_npm)"
 )
 
@@ -802,6 +850,38 @@ php_ext_plugin() {
     fi
 }
 
+# Where each plugin lives, for reference.
+plugin_paths() {
+    local extdir web_home line cmd
+    extdir=$(php -r 'echo ini_get("extension_dir");' 2>/dev/null || true)
+    web_home=$(getent passwd "$WEB_USER" | cut -d: -f6)
+    row() { printf '%-12s %s\n' "$1" "${2:-not installed}"; }
+    ext_path() { if [[ -f $extdir/$1.so ]]; then echo "$extdir/$1.so"; elif php_has_ext "$1"; then echo "built into PHP"; fi; }
+    row Redis "$(command -v redis-server || true)"
+    row phpredis "$(ext_path redis)"
+    row Memcached "$(command -v memcached || true)"
+    row GD "$(ext_path gd)"
+    row Imagick "$(ext_path imagick)"
+    row DOM "$(ext_path dom)"
+    row Playwright "$([[ -d $(npm root -g 2>/dev/null || echo /none)/playwright ]] && echo "$(npm root -g)/playwright; browsers $PW_BROWSERS")"
+    row Puppeteer "$([[ -d $(npm root -g 2>/dev/null || echo /none)/puppeteer ]] && echo "$(npm root -g)/puppeteer; Chrome $web_home/.cache/puppeteer")"
+    row pdf-lib "$([[ -d $(npm root -g 2>/dev/null || echo /none)/pdf-lib ]] && echo "$(npm root -g)/pdf-lib")"
+    row PM2 "$(command -v pm2 || true)"
+    for line in "${ESSENTIALS[@]}"; do
+        read -r cmd _ <<<"$line"
+        [[ $cmd == *:* ]] && continue
+        row "$cmd" "$(command -v "$cmd" || true)"
+    done
+}
+
+show_plugin_paths() {
+    local tmp
+    tmp=$(mktemp)
+    plugin_paths >"$tmp"
+    whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W"
+    rm -f "$tmp"
+}
+
 plugins() {
     local choice state missing=0 line cmd
     while true; do
@@ -809,14 +889,16 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; essential_installed "$cmd" || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 18 "$W" 7 \
+        choice=$(wt --menu "Plugins / libraries:" 20 "$W" 9 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
             redis "Redis, cache and queues ($(command -v redis-server >/dev/null && echo installed || echo "not installed"))" \
             memcached "Memcached, cache ($(command -v memcached >/dev/null && echo installed || echo "not installed"))" \
             gd "GD, PHP image processing ($(php_has_ext gd && echo installed || echo "not installed"))" \
             imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
-            pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))") || return 0
+            playwright "Playwright, browser automation, Chromium ($([[ -z $(playwright_todo) ]] && echo installed || echo "not installed"))" \
+            pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))" \
+            paths "Show where each plugin is installed (paths)") || return 0
         case $choice in
             essentials) essentials ;;
             redis) cache_server Redis redis-server redis-server redis redis-server redis redis ;;
@@ -824,7 +906,9 @@ plugins() {
             gd) php_ext_plugin GD gd ;;
             imagick) php_ext_plugin Imagick imagick ;;
             browsershot) browsershot ;;
+            playwright) playwright_plugin ;;
             pm2) pm2_plugin ;;
+            paths) show_plugin_paths ;;
         esac
     done
 }
