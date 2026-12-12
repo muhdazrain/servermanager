@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.23.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.24.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1277,11 +1277,23 @@ swap_menu() {
     done
 }
 
-# Two-line summary shown above the main menu.
+# Version number of a command's "--version" output, or "not installed".
+tool_version() {
+    local v
+    command -v "$1" >/dev/null || { echo "not installed"; return 0; }
+    v=$("$@" 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+    echo "${v:-unknown}"
+}
+
+# Summary shown above the main menu. PostgreSQL shows the psql version, normally the same as the server's.
+# shortcut: the MySQL line reads mysqld or mariadbd, so it shows nothing when only a remote client is installed.
 server_summary() {
     # shellcheck disable=SC1091
     echo "OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
     echo "CPU cores: $(nproc)   RAM: $(free -h | awk '/^Mem:/ { print $2 }')   Disk free: $(df -h / | awk 'NR == 2 { print $4 " of " $2 }')"
+    local my=mysqld
+    command -v mysqld >/dev/null || my=mariadbd
+    echo "PHP: $(tool_version php -v)   MySQL: $(tool_version "$my" --version)   PostgreSQL: $(tool_version psql --version)"
 }
 
 main() {

@@ -22,7 +22,7 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
-The main menu shows the OS, CPU cores, total RAM and free disk space.
+The main menu shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB and PostgreSQL versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site**, then:
