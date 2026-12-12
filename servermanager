@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.25.2"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.26.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -111,6 +111,9 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     rm -f "$f"
     [[ $(php_pkg_for php8.2-xml 8.2 8.3) == php8.3-xml && $(php_pkg_for libapache2-mod-php8.2 8.2 8.4) == libapache2-mod-php8.4 ]] \
         || { echo "FAIL: php_pkg_for"; exit 1; }
+    [[ $(sql_str mysql "a'b\\c") == "'a\\'b\\\\c'" && $(sql_str postgres "a'b\\c") == "'a''b\\c'" ]] || { echo "FAIL: sql_str"; exit 1; }
+    for d in app user_1 _x; do valid_ident "$d" || { echo "FAIL: ident $d should be valid"; exit 1; }; done
+    for d in 'a-b' '1abc' 'a;b' ''; do ! valid_ident "$d" || { echo "FAIL: ident $d should be invalid"; exit 1; }; done
     echo "selftest OK"
 }
 
@@ -775,22 +778,260 @@ essentials() {
     if ((ok)); then msg "Installed: ${picked}"; else msg "Install failed. See the terminal output."; fi
 }
 
-# Redis or Memcached: the server (local only, as the packages default to), started on boot,
-# plus the PHP extension Laravel's phpredis / memcached drivers use.
-cache_server() {
-    local name=$1 bin=$2 deb=$3 rhel=$4 svc_deb=$5 svc_rhel=$6 svc ext=$7 ext_note
-    svc=$([[ $OS == debian ]] && echo "$svc_deb" || echo "$svc_rhel")
-    if command -v "$bin" >/dev/null; then
-        msg "$name is installed.\n\nService:       $svc ($(systemctl is-active "$svc" 2>/dev/null || true))\nPHP extension: $(php_has_ext "$ext" && echo "$ext loaded" || echo "$ext not loaded")"
-        return 0
+# --- Applications: install and manage server software ---
+# Fields: NAME DESC BIN (any one found = installed) SVCS (first existing systemd unit) VERARG
+# DEB / RHEL (package sets separated by |, the first that installs wins) EXT (PHP extension to add).
+app_def() {
+    NAME="" DESC="" BIN="" SVCS="" VERARG=--version DEB="" RHEL="" EXT=""
+    case $1 in
+        apache) NAME=Apache DESC="web server" BIN=$APACHECTL SVCS=$HTTPD VERARG=-v DEB=apache2 RHEL="httpd mod_ssl" ;;
+        nginx) NAME=Nginx DESC="web server, shares ports 80/443 with Apache" BIN=nginx SVCS=nginx VERARG=-v DEB=nginx RHEL=nginx ;;
+        php) NAME=PHP DESC="runs Laravel" BIN=php VERARG=-v
+            DEB="php libapache2-mod-php php-cli php-mbstring php-xml php-curl php-zip php-bcmath php-intl php-gd unzip"
+            RHEL="php php-cli php-fpm php-mbstring php-xml php-bcmath php-intl php-gd php-mysqlnd" ;;
+        mysql) NAME="MySQL / MariaDB" DESC="database" BIN="mysqld mariadbd" SVCS="mysql mysqld mariadb"
+            DEB="mysql-server|mariadb-server" RHEL="mysql-server|mariadb-server" ;;
+        postgres) NAME=PostgreSQL DESC="database" BIN=psql SVCS=postgresql DEB="postgresql postgresql-contrib" RHEL="postgresql-server postgresql-contrib" ;;
+        redis) NAME=Redis DESC="cache and queues" BIN=redis-server SVCS="redis-server redis" DEB=redis-server RHEL=redis EXT=redis ;;
+        memcached) NAME=Memcached DESC="cache" BIN=memcached SVCS=memcached DEB=memcached RHEL=memcached EXT=memcached ;;
+        node) NAME="Node.js" DESC="JavaScript runtime with npm" BIN=node VERARG=-v ;;
+    esac
+}
+
+app_installed() { local b; for b in $BIN; do command -v "$b" >/dev/null && return 0; done; return 1; }
+
+app_version() {
+    local b
+    for b in $BIN; do command -v "$b" >/dev/null || continue; "$b" $VERARG 2>&1 | head -1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true; return 0; done
+}
+
+app_service() { local s; for s in $SVCS; do ! systemctl cat "$s" >/dev/null 2>&1 || { echo "$s"; return 0; }; done; }
+
+port80_busy() { ss -ltn 2>/dev/null | awk '$4 ~ /:80$/ { f = 1 } END { exit !f }'; }
+
+# Install the first package set that works.
+app_pkgs() {
+    local sets alt p
+    IFS='|' read -ra sets <<<"$([[ $OS == debian ]] && echo "$DEB" || echo "$RHEL")"
+    for alt in "${sets[@]}"; do
+        read -ra p <<<"$alt"
+        pkg_install "${p[@]}" && return 0
+    done
+    return 1
+}
+
+app_install() {
+    local key=$1 svc hold=0 made=0 note="" what
+    if [[ $key == node ]]; then
+        what="install Node.js 22 with npm (NodeSource)$(command -v node >/dev/null && echo ", replacing the Node $(node -v) that is here")"
+    else
+        what="install $([[ $OS == debian ]] && echo "${DEB%%|*}" || echo "${RHEL%%|*}")${DESC:+ ($DESC)}"$'\n'"- start it now and on boot"
+        [[ -z $EXT ]] || what+=$'\n'"- install the PHP $EXT extension and restart PHP"
     fi
-    wt --yesno "Install $name? This will:\n\n- install $([[ $OS == debian ]] && echo "$deb" || echo "$rhel") and start $svc on boot (listens on localhost only)\n- install the PHP $ext extension and restart PHP" 12 "$W" || return 0
-    step "Install $name"
-    pkg_install "$([[ $OS == debian ]] && echo "$deb" || echo "$rhel")" || { msg "Installing $name failed. See the terminal output."; return 0; }
-    systemctl enable --now "$svc" || true
-    ext_note="PHP $ext extension installed."
-    php_ext_install "$ext" || ext_note="The PHP $ext extension couldn't be installed. $([[ $ext == redis ]] && echo 'Use predis instead: composer require predis/predis and REDIS_CLIENT=predis.')"
-    msg "$name installed, service $svc: $(systemctl is-active "$svc" 2>/dev/null || true).\n\n$ext_note"
+    if [[ $key == nginx ]] && port80_busy; then
+        hold=1
+        what+=$'\n\n'"Port 80 is in use (Apache?), so Nginx will be installed but NOT started. Stop Apache or move one of them to other ports, then start Nginx here."
+    fi
+    wt --yesno "Install $NAME? This will:\n\n- $what" 16 "$W" || return 0
+    if [[ $key == node ]]; then
+        install_node22 || { msg "Installing $NAME failed. See the terminal output."; return 0; }
+    else
+        step "Install $NAME"
+        # Stop the package from starting a service that can't bind its port (apt would report an error).
+        if ((hold)) && [[ $OS == debian && ! -e /usr/sbin/policy-rc.d ]]; then
+            printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d && made=1
+        fi
+        if app_pkgs; then
+            ((! made)) || rm -f /usr/sbin/policy-rc.d
+        else
+            ((! made)) || rm -f /usr/sbin/policy-rc.d
+            msg "Installing $NAME failed. See the terminal output."
+            return 0
+        fi
+        [[ $OS == debian || $key != postgres || -f /var/lib/pgsql/data/PG_VERSION ]] || postgresql-setup --initdb || true
+        svc=$(app_service)
+        if [[ -n $svc ]]; then
+            if ((hold)); then systemctl enable "$svc" || true; else systemctl enable --now "$svc" || true; fi
+        fi
+        if [[ -n $EXT ]]; then
+            php_ext_install "$EXT" || note="The PHP $EXT extension couldn't be installed. $([[ $EXT == redis ]] && echo 'Use predis instead: composer require predis/predis and REDIS_CLIENT=predis.')"
+        fi
+        [[ $key != php ]] || apache_reload || true
+    fi
+    msg "$NAME installed.${note:+\n\n$note}"
+}
+
+app_status() {
+    local svc t
+    svc=$(app_service)
+    t="Version: $(app_version)"
+    [[ -z $svc ]] || t+="\nService: $svc ($(systemctl is-active "$svc" 2>/dev/null || true), on boot: $(systemctl is-enabled "$svc" 2>/dev/null || true))"
+    [[ -z $EXT ]] || t+="\nPHP $EXT extension: $(php_has_ext "$EXT" && echo loaded || echo "not loaded")"
+    [[ $1 != node ]] || t+="\nnpm: $(npm -v 2>/dev/null || echo "not installed")"
+    [[ $1 != php ]] || t+="\nphp.ini (Apache): $(php_ini)"
+    msg "$NAME\n\n$t"
+}
+
+# Page of one application: install it first if missing, then status, service control and its own tools.
+app_page() {
+    local key=$1 svc state choice items
+    app_def "$key"
+    app_installed || { app_install "$key"; app_installed || return 0; }
+    while true; do
+        svc=$(app_service)
+        items=(status "Version and status")
+        if [[ -n $svc ]]; then
+            state=$(systemctl is-active "$svc" 2>/dev/null || true)
+            items+=(restart "Restart $svc")
+            if [[ $state == active ]]; then items+=(stop "Stop $svc"); else items+=(start "Start $svc"); fi
+        fi
+        case $key in
+            php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version") ;;
+            mysql | postgres) items+=(users "Manage users and databases") ;;
+        esac
+        choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
+        case $choice in
+            status) app_status "$key" ;;
+            restart | start)
+                if systemctl "$choice" "$svc"; then msg "$svc: $choice done."; else msg "$svc: $choice failed. See the terminal output."; fi ;;
+            stop) if wt --yesno "Stop $svc? Anything using it goes down until you start it again." 8 "$W"; then
+                    if systemctl stop "$svc"; then msg "$svc stopped."; else msg "$svc: stop failed. See the terminal output."; fi
+                fi ;;
+            settings) php_settings ;;
+            version) php_version ;;
+            users) db_users "$key" ;;
+        esac
+    done
+}
+
+applications() {
+    local key items choice
+    while true; do
+        items=()
+        for key in apache nginx php mysql postgres redis memcached node; do
+            app_def "$key"
+            items+=("$key" "$NAME, $DESC ($(app_installed && app_version || echo "not installed"))")
+        done
+        choice=$(wt --menu "Applications:" 18 "$W" 8 "${items[@]}") || return 0
+        app_page "$choice"
+    done
+}
+
+# --- MySQL / PostgreSQL users ---
+valid_ident() { [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]]; }
+
+# SQL string literal for the engine (mysql or postgres).
+sql_str() {
+    local s=$2
+    if [[ $1 == mysql ]]; then s=${s//\\/\\\\}; s=${s//\'/\\\'}; else s=${s//\'/\'\'}; fi
+    printf "'%s'" "$s"
+}
+
+# Run the SQL on stdin as the database admin (MySQL: root over the socket; PostgreSQL: the postgres user).
+# Stdin keeps passwords out of the process list.
+db_sql() {
+    if [[ $1 == mysql ]]; then mysql -N -B; else (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qAt); fi
+}
+
+# One user per line: MySQL "name@host", PostgreSQL "name". System accounts are left out.
+db_accounts() {
+    if [[ $1 == mysql ]]; then
+        db_sql mysql <<<"SELECT CONCAT(user,'@',host) FROM mysql.user WHERE user NOT IN ('','root','mysql','mariadb.sys','mysql.sys','mysql.session','mysql.infoschema','debian-sys-maint') ORDER BY 1"
+    else
+        db_sql postgres <<<"SELECT rolname FROM pg_roles WHERE rolname !~ '^pg_' AND rolname <> 'postgres' ORDER BY 1"
+    fi
+}
+
+db_databases() {
+    if [[ $1 == mysql ]]; then
+        db_sql mysql <<<"SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY 1"
+    else
+        db_sql postgres <<<"SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY 1"
+    fi
+}
+
+# A line from db_accounts as an SQL account name.
+db_acct() {
+    if [[ $1 == mysql ]]; then printf '%s@%s' "$(sql_str mysql "${2%@*}")" "$(sql_str mysql "${2##*@}")"; else printf '"%s"' "${2//\"/\"\"}"; fi
+}
+
+# Password in $PASS (a command substitution would swallow the dialogs).
+ask_password() {
+    local again
+    PASS=$(wt --passwordbox "Password:" 9 "$W") || return 1
+    [[ -n $PASS ]] || { msg "The password can't be empty."; return 1; }
+    again=$(wt --passwordbox "Repeat the password:" 9 "$W") || return 1
+    [[ $PASS == "$again" ]] || { msg "The passwords don't match."; return 1; }
+}
+
+# Menu of the existing users; the pick goes to $ROW.
+db_pick() {
+    local out r items=()
+    out=$(db_accounts "$1" 2>&1) || { msg "Can't query $1:\n\n$out"; return 1; }
+    while IFS= read -r r; do [[ -z $r ]] || items+=("$r" ""); done <<<"$out"
+    ((${#items[@]})) || { msg "No users yet."; return 1; }
+    ROW=$(wt --menu "$2" 18 "$W" 10 "${items[@]}") || return 1
+}
+
+db_run() {
+    local out
+    if out=$(db_sql "$1" <<<"$2" 2>&1); then msg "$3"; else msg "Failed:\n\n$out"; fi
+}
+
+db_user_add() {
+    local eng=$1 name host db acct q='"'
+    name=$(wt --inputbox "New user name (letters, digits and _, up to 32):" 9 "$W") || return 0
+    valid_ident "$name" || { msg "Invalid user name."; return 0; }
+    if [[ $eng == mysql ]]; then
+        host=$(wt --inputbox "Allowed host (localhost = this server only, % = anywhere):" 9 "$W" localhost) || return 0
+        [[ $host =~ ^[A-Za-z0-9_.%:-]+$ ]] || { msg "Invalid host."; return 0; }
+        acct="$(sql_str mysql "$name")@$(sql_str mysql "$host")" q='`'
+    else
+        acct="\"$name\""
+    fi
+    db=$(wt --inputbox "Database to create for this user (empty = none):" 9 "$W" "$name") || return 0
+    [[ -z $db ]] || valid_ident "$db" || { msg "Invalid database name."; return 0; }
+    ask_password || return 0
+    local sql
+    if [[ $eng == mysql ]]; then
+        sql="CREATE USER $acct IDENTIFIED BY $(sql_str mysql "$PASS");"
+        [[ -z $db ]] || sql+="CREATE DATABASE IF NOT EXISTS ${q}${db}${q}; GRANT ALL ON ${q}${db}${q}.* TO $acct;"
+    else
+        sql="CREATE ROLE $acct LOGIN PASSWORD $(sql_str postgres "$PASS");"
+        if [[ -z $db ]]; then :
+        elif [[ -n $(db_sql postgres <<<"SELECT 1 FROM pg_database WHERE datname='$db'" 2>/dev/null) ]]; then
+            sql+="GRANT ALL ON DATABASE \"$db\" TO $acct;"
+        else
+            sql+="CREATE DATABASE \"$db\" OWNER $acct;"
+        fi
+    fi
+    db_run "$eng" "$sql" "User $name created${db:+ with database $db}."
+}
+
+db_users() {
+    local eng=$1 choice tmp
+    while true; do
+        choice=$(wt --menu "$eng: users and databases" 13 "$W" 3 \
+            list "List users and databases" \
+            add "Add a user (and a database)" \
+            password "Change a user's password") || return 0
+        case $choice in
+            list)
+                tmp=$(mktemp)
+                { echo "Users:"; db_accounts "$eng" 2>&1 | sed 's/^/  /'; echo; echo "Databases:"; db_databases "$eng" 2>&1 | sed 's/^/  /'; } >"$tmp" || true
+                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 20 "$W"
+                rm -f "$tmp" ;;
+            add) db_user_add "$eng" ;;
+            password)
+                db_pick "$eng" "Change the password of:" || continue
+                ask_password || continue
+                if [[ $eng == mysql ]]; then
+                    db_run mysql "ALTER USER $(db_acct mysql "$ROW") IDENTIFIED BY $(sql_str mysql "$PASS");" "Password changed for $ROW."
+                else
+                    db_run postgres "ALTER ROLE $(db_acct postgres "$ROW") PASSWORD $(sql_str postgres "$PASS");" "Password changed for $ROW."
+                fi ;;
+        esac
+    done
 }
 
 # PHP extension with no server of its own (gd, imagick).
@@ -843,10 +1084,8 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; essential_installed "$cmd" || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 19 "$W" 8 \
+        choice=$(wt --menu "Plugins / libraries:" 17 "$W" 6 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
-            redis "Redis, cache and queues ($(command -v redis-server >/dev/null && echo installed || echo "not installed"))" \
-            memcached "Memcached, cache ($(command -v memcached >/dev/null && echo installed || echo "not installed"))" \
             gd "GD, PHP image processing ($(php_has_ext gd && echo installed || echo "not installed"))" \
             imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
@@ -854,8 +1093,6 @@ plugins() {
             paths "Show where each plugin is installed (paths)") || return 0
         case $choice in
             essentials) essentials ;;
-            redis) cache_server Redis redis-server redis-server redis redis-server redis redis ;;
-            memcached) cache_server Memcached memcached memcached memcached memcached memcached memcached ;;
             gd) php_ext_plugin GD gd ;;
             imagick) php_ext_plugin Imagick imagick ;;
             browsershot) browsershot ;;
@@ -1395,30 +1632,36 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "$(server_summary)" 22 "$W" 11 \
+        # "-" rows are section headers; picking one does nothing.
+        choice=$(wt --menu "$(server_summary)" 0 "$W" 15 \
+            - "--- Sites ---" \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
-            5 "PHP settings (upload, memory, timeout)" \
-            6 "Plugins / libraries (tools, Redis, Memcached, PDF, PM2)" \
-            7 "Migrate folder to/from another server (rsync/scp)" \
-            8 "SSH key for GitHub/Bitbucket" \
-            9 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            10 "Swap memory (add, remove)" \
-            11 "Exit") || exit 0
+            - "--- Server ---" \
+            5 "Applications (web servers, PHP, databases, Redis, Node)" \
+            6 "PHP settings (upload, memory, timeout)" \
+            7 "Swap memory (add, remove)" \
+            - "--- Tools ---" \
+            8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
+            9 "Migrate folder to/from another server (rsync/scp)" \
+            10 "SSH key for GitHub/Bitbucket" \
+            11 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            12 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
-            5) php_settings ;;
-            6) plugins ;;
-            7) migrate ;;
-            8) ssh_key ;;
-            9) crontab_manager ;;
-            10) swap_menu ;;
-            11) exit 0 ;;
+            5) applications ;;
+            6) php_settings ;;
+            7) swap_menu ;;
+            8) plugins ;;
+            9) migrate ;;
+            10) ssh_key ;;
+            11) crontab_manager ;;
+            12) exit 0 ;;
         esac
     done
 }
