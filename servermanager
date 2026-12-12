@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.25.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.25.2"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1079,7 +1079,7 @@ php_settings() {
 # All vhost files ($AVAIL). A certbot <site>-le-ssl.conf is shown under its http site
 # and enabled, disabled or deleted together with it.
 sites() {
-    local items=() conf base name ssl state action
+    local items=() conf base name ssl state action cert shared
     while true; do
         items=()
         while read -r base; do
@@ -1098,7 +1098,9 @@ sites() {
         name="Domains: $(vhost_names "$(site_conf "$base")")
 Files:   $(site_conf "$base")${ssl:+ and $(site_conf "$ssl")}"
         if site_enabled "$base" || { [[ -n $ssl ]] && site_enabled "$ssl"; }; then
-            action=$(wt --menu "$base is enabled.\n\n$name" 14 "$W" 1 disable "Disable site") || continue
+            action=$(wt --menu "$base is enabled.\n\n$name" 15 "$W" 2 \
+                disable "Disable site" \
+                disable_delete "Disable site and delete its vhost file") || continue
         else
             action=$(wt --menu "$base is disabled.\n\n$name" 15 "$W" 2 \
                 enable "Enable site" \
@@ -1116,6 +1118,37 @@ Files:   $(site_conf "$base")${ssl:+ and $(site_conf "$ssl")}"
                     msg "Disabled $base."
                 else
                     msg "Disabled $base, but Apache didn't reload. See the terminal output."
+                fi ;;
+            disable_delete)
+                # Certificate used by this site's SSL vhost (or named after the site), unless another enabled vhost uses it too.
+                cert="" shared=""
+                if [[ -n $ssl ]]; then
+                    cert=$(basename "$(dirname "$(awk '$1 == "SSLCertificateFile" { print $2; exit }' "$(site_conf "$ssl")")")")
+                else
+                    cert=$(awk '$1 == "ServerName" { print $2; exit }' "$(site_conf "$base")")
+                fi
+                if [[ -n $cert && -f $LIVE/$cert/cert.pem ]]; then
+                    shared=$(enabled_confs | grep -v -e "/$base.conf$" ${ssl:+-e "/$ssl.conf$"} | xargs -r grep -lF "$LIVE/$cert/" 2>/dev/null || true)
+                else
+                    cert=""
+                fi
+                wt --defaultno --yesno "Disable and delete $base?\n\n$name\n\nThe site stops being served and its Apache vhost file is deleted. The site folder stays.\n\n$(
+                    if [[ -z $cert ]]; then echo "No certbot certificate found for this site."
+                    elif [[ -n $shared ]]; then echo "WARNING: certificate $cert is also used by other vhosts, so it is kept:\n$shared"
+                    else echo "WARNING: the certbot certificate $cert is deleted too. This can't be undone; a new one needs certbot and DNS pointing here."; fi)\n\nThis can't be undone." 22 "$W" || continue
+                step "Disable and delete $base"
+                for conf in "$base" $ssl; do
+                    ! site_enabled "$conf" || site_disable "$conf"
+                done
+                rm -f "$(site_conf "$base")" ${ssl:+"$(site_conf "$ssl")"}
+                if [[ -n $cert && -z $shared ]]; then
+                    step "Delete certificate $cert"
+                    certbot delete --cert-name "$cert" --non-interactive || msg "The vhost was deleted but certbot couldn't delete $cert. See the terminal output."
+                fi
+                if apache_reload; then
+                    msg "Disabled and deleted $base${ssl:+ and $ssl}${cert:+$([[ -z $shared ]] && echo ", and the certificate $cert")}."
+                else
+                    msg "Deleted $base${ssl:+ and $ssl}, but Apache didn't reload. See the terminal output."
                 fi ;;
             enable)
                 wt --yesno "Enable $base?\n\n$name" 12 "$W" || continue
