@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.24.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.25.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -109,6 +109,8 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(fstab_without_swap "$f") == "/dev/vda1 / ext4 defaults 0 1
 /swapfile2 none swap sw 0 0" ]] || { echo "FAIL: fstab_without_swap"; exit 1; }
     rm -f "$f"
+    [[ $(php_pkg_for php8.2-xml 8.2 8.3) == php8.3-xml && $(php_pkg_for libapache2-mod-php8.2 8.2 8.4) == libapache2-mod-php8.4 ]] \
+        || { echo "FAIL: php_pkg_for"; exit 1; }
     echo "selftest OK"
 }
 
@@ -891,6 +893,151 @@ fpm_service() {
     esac
 }
 
+# --- PHP version switch ---
+PHP_VERSIONS=(7.4 8.0 8.1 8.2 8.3 8.4 8.5)
+
+# php8.2-xml -> php8.3-xml, libapache2-mod-php8.2 -> libapache2-mod-php8.3
+php_pkg_for() { echo "${1//php$2/php$3}"; }
+
+php_cli_version() { php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true; }
+
+# How Apache runs PHP on Debian: mod_php, fpm or none.
+php_mode() {
+    local f
+    for f in /etc/apache2/mods-enabled/php*.load; do [[ -e $f ]] && { echo mod_php; return 0; }; done
+    for f in /etc/apache2/conf-enabled/php*-fpm.conf; do [[ -e $f ]] && { echo fpm; return 0; }; done
+    echo none
+}
+
+# State of a PHP version in apt: installed, available, or missing.
+php_pkg_state() {
+    if dpkg -s "php$1-cli" >/dev/null 2>&1; then echo installed
+    elif [[ -n $(apt-cache madison "php$1-cli" 2>/dev/null) ]]; then echo available
+    else echo missing
+    fi
+}
+
+# The ondrej PPA carries every PHP version on Ubuntu. Returns 1 when it can't be added.
+php_add_ppa() {
+    # shellcheck disable=SC1091
+    [[ $(. /etc/os-release && echo "$ID") == ubuntu ]] || return 1
+    step "Add ondrej/php PPA"
+    apt-get install -y software-properties-common && add-apt-repository -y ppa:ondrej/php \
+        && apt-get update --allow-releaseinfo-change
+}
+
+# Debian/Ubuntu: install $2 next to $1 with the same extensions, carry the four php.ini settings over,
+# then point Apache and the CLI at it. Every step must succeed, the caller undoes it otherwise.
+php_switch_debian() {
+    local cur=$1 new=$2 mode=$3 pkgs=() p np key sub=apache2 old_ini new_ini
+    [[ $mode == fpm ]] && sub=fpm
+    while read -r p; do
+        [[ $p == "php$cur" ]] && continue
+        np=$(php_pkg_for "$p" "$cur" "$new")
+        [[ -n $(apt-cache madison "$np" 2>/dev/null) ]] && pkgs+=("$np")
+    done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "php$cur-*" "libapache2-mod-php$cur" 2>/dev/null | awk '$1 ~ /^ii/ { print $2 }')
+    pkgs+=("php$new-cli")
+    [[ $mode == fpm ]] && pkgs+=("php$new-fpm")
+    [[ $mode == mod_php ]] && pkgs+=("libapache2-mod-php$new")
+
+    # Two mod_php versions can't be loaded together, so the old one goes first.
+    if [[ $mode == mod_php ]]; then a2dismod "php$cur" || return 1; fi
+    step "Install PHP $new"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" || return 1
+
+    old_ini=/etc/php/$cur/$sub/php.ini new_ini=/etc/php/$new/$sub/php.ini
+    if [[ -f $old_ini && -f $new_ini ]]; then
+        step "Copy php.ini settings"
+        [[ -f $new_ini.servermanager.bak ]] || cp "$new_ini" "$new_ini.servermanager.bak"
+        for key in upload_max_filesize post_max_size memory_limit max_execution_time; do
+            set_ini "$new_ini" "$key" "$(get_ini "$old_ini" "$key")"
+        done
+    fi
+
+    step "Switch Apache and the CLI to PHP $new"
+    if [[ $mode == mod_php ]]; then
+        a2enmod "php$new" || return 1
+    else
+        systemctl enable --now "php$new-fpm" || return 1
+        a2disconf "php$cur-fpm" || return 1
+        a2enconf "php$new-fpm" || return 1
+    fi
+    update-alternatives --set php "/usr/bin/php$new" || return 1
+    "$APACHECTL" configtest || return 1
+    systemctl restart "$HTTPD" || return 1
+}
+
+php_rollback_debian() {
+    local cur=$1 new=$2 mode=$3
+    step "Undo: back to PHP $cur"
+    if [[ $mode == mod_php ]]; then
+        a2dismod "php$new" || true
+        a2enmod "php$cur" || true
+    else
+        a2disconf "php$new-fpm" || true
+        a2enconf "php$cur-fpm" || true
+    fi
+    update-alternatives --set php "/usr/bin/php$cur" || true
+    systemctl restart "$HTTPD" || true
+}
+
+php_version() {
+    local cur mode v items=() state target warn
+    if [[ $OS == rhel ]]; then php_version_rhel; return 0; fi
+    mode=$(php_mode)
+    [[ $mode != none ]] || { msg "Apache has no PHP handler (mod_php or PHP-FPM) enabled, so there is nothing to switch."; return 0; }
+    cur=$(php_ini); cur=${cur#/etc/php/}; cur=${cur%%/*}
+    for v in "${PHP_VERSIONS[@]}"; do
+        [[ $v == "$cur" ]] && continue
+        state=$(php_pkg_state "$v")
+        items+=("$v" "$([[ $v < $cur ]] && echo "downgrade" || echo "upgrade") ($state$([[ $state == missing ]] && echo ", needs the ondrej PPA"))")
+    done
+    target=$(wt --menu "PHP $cur runs Apache ($mode); the CLI is PHP $(php_cli_version).\nSwitch both to:" 18 "$W" 8 "${items[@]}") || return 0
+    if [[ $(php_pkg_state "$target") == missing ]]; then
+        wt --yesno "PHP $target isn't in your apt sources. Add the ondrej/php PPA (Ubuntu only)?" 9 "$W" || return 0
+        php_add_ppa || { msg "Couldn't add the PPA. See the terminal output."; return 0; }
+        [[ $(php_pkg_state "$target") != missing ]] || { msg "PHP $target still isn't available."; return 0; }
+    fi
+    warn=$(grep -rl "php$cur-fpm" /etc/apache2/sites-available 2>/dev/null | tr '\n' ' ' || true)
+    wt --defaultno --yesno "Switch PHP $cur -> $target?
+
+- install PHP $target with the same extensions as $cur
+- copy upload_max_filesize, post_max_size, memory_limit and max_execution_time
+- Apache ($mode) and the CLI (php, artisan, composer) use $target
+- PHP $cur stays installed, so you can switch back
+- Apache restarts: a few seconds of downtime
+${warn:+
+These vhosts name php$cur-fpm and need editing by hand: $warn
+}
+Check that your apps and composer packages support PHP $target first." 22 "$W" || return 0
+
+    if php_switch_debian "$cur" "$target" "$mode"; then
+        msg "Apache and the CLI now use PHP $(php_cli_version).\n\nRun \"composer install\" in your apps if a package needs a different PHP version."
+    else
+        php_rollback_debian "$cur" "$target" "$mode"
+        msg "Switching to PHP $target failed and was undone: Apache and the CLI use PHP $cur again. See the terminal output."
+    fi
+}
+
+# AlmaLinux/Rocky: PHP versions are dnf module streams of the distro's AppStream.
+# shortcut: only the distro's own streams, no Remi, and no automatic undo (dnf has no cheap one).
+php_version_rhel() {
+    local cur stream items=() target
+    cur=$(php_cli_version)
+    while read -r stream; do
+        [[ $stream == "$cur" ]] || items+=("$stream" "stream php:$stream")
+    done < <(dnf -q module list php 2>/dev/null | awk '$1 == "php" { print $2 }' | sort -uV)
+    ((${#items[@]})) || { msg "No other PHP module streams found (dnf module list php)."; return 0; }
+    target=$(wt --menu "PHP $cur is active. Switch to module stream:" 16 "$W" 8 "${items[@]}") || return 0
+    wt --defaultno --yesno "Switch PHP $cur -> $target with dnf module switch-to php:$target?\n\nThis upgrades or downgrades every installed php package, restarts php-fpm and Apache (a few seconds of downtime), and keeps /etc/php.ini.\n\nCheck that your apps support PHP $target first." 16 "$W" || return 0
+    step "dnf module switch-to php:$target"
+    if dnf module switch-to -y "php:$target" && { systemctl restart php-fpm 2>/dev/null || true; } && systemctl restart "$HTTPD"; then
+        msg "PHP is now $(php_cli_version)."
+    else
+        msg "Switching failed. See the terminal output; dnf module list php shows what is enabled."
+    fi
+}
+
 php_settings() {
     local ini key items val pattern hint fpm
     ini=$(php_ini)
@@ -901,7 +1048,9 @@ php_settings() {
             items+=("$key" "$(get_ini "$ini" "$key")")
         done
         fpm=$(fpm_service "$ini")
-        key=$(wt --menu "PHP settings for Apache${fpm:+ ($fpm)}\n$ini" 15 "$W" 4 "${items[@]}") || return 0
+        items+=(version "PHP version: $(php_cli_version) (upgrade / downgrade)")
+        key=$(wt --menu "PHP settings for Apache${fpm:+ ($fpm)}\n$ini" 16 "$W" 5 "${items[@]}") || return 0
+        if [[ $key == version ]]; then php_version; ini=$(php_ini); continue; fi
         case $key in
             max_execution_time) pattern='^[0-9]+$' hint="Seconds, 0 = no limit. Example: 300" ;;
             memory_limit) pattern='^(-1|[0-9]+[KMG]?)$' hint="Size like 512M or 1G, -1 = no limit" ;;
@@ -1125,100 +1274,6 @@ crontab_manager() {
     done
 }
 
-# --- Ask AI (OpenRouter) ---
-AI_CFG=/root/.servermanager.env   # OPENROUTER_API_KEY, OPENROUTER_MODEL; mode 600
-AI_MODEL_DEFAULT=deepseek/deepseek-v4.1-flash-1017
-
-# Value of KEY in the env file, without the quotes set_env may have added.
-ai_get() {
-    [[ -f $AI_CFG ]] || return 0
-    K=$1 awk 'BEGIN { k = ENVIRON["K"] } index($0, k "=") == 1 { v = substr($0, length(k) + 2); gsub(/^'"'"'|'"'"'$/, "", v); print v; exit }' "$AI_CFG"
-}
-ai_set() { touch "$AI_CFG" && chmod 600 "$AI_CFG" && set_env "$AI_CFG" "$1" "$2"; }
-ai_model() { local m; m=$(ai_get OPENROUTER_MODEL); echo "${m:-$AI_MODEL_DEFAULT}"; }
-
-# Snapshot of this server, sent only with a question that starts with /server-context.
-ai_context() {
-    local conf log=/var/log/apache2/error.log
-    [[ $OS == rhel ]] && log=/var/log/httpd/error_log
-    echo "Server context:"
-    # shellcheck disable=SC1091
-    echo "OS: $(. /etc/os-release && echo "$PRETTY_NAME"); host: $(hostname); $(uptime -p)"
-    echo "$(php -v 2>/dev/null | head -1); $HTTPD: $(systemctl is-active "$HTTPD")"
-    free -h | sed -n 1,2p
-    df -h / | tail -1
-    echo "Enabled sites (domains -> docroot):"
-    while read -r conf; do
-        echo "- $(vhost_names "$conf") -> $(awk '$1 == "DocumentRoot" { print $2; exit }' "$conf")"
-    done < <(enabled_confs)
-    echo "Last 30 lines of $log:"
-    tail -n 30 "$log" 2>/dev/null
-}
-
-ai_chat() {
-    command -v jq >/dev/null || { msg "jq is missing. Install it from Plugins / libraries > Essential tools."; return 0; }
-    local key model q sent hist='[]' sys payload hdr out
-    key=$(ai_get OPENROUTER_API_KEY)
-    [[ -n $key ]] || { msg "Set the OpenRouter API key first."; return 0; }
-    model=$(ai_model)
-    sys="You are a server assistant for a Linux server running Apache, PHP and Laravel apps. The user reads you in a terminal: answer concisely in plain text, no markdown tables. You only advise; you cannot run commands."
-    while true; do
-        q=$(wt --inputbox "Ask ($model). Start with /server-context to send server info (OS, memory, disk, sites, Apache error log tail) with the question. Cancel to leave:" 10 "$W") || return 0
-        [[ -n $q ]] || continue
-        sent=$q
-        if [[ $q == "/server-context"* ]]; then
-            q=${q#/server-context}; q=${q# }
-            [[ -n $q ]] || { msg "Add your question after /server-context."; continue; }
-            sent="$q"$'\n\n'"$(ai_context 2>/dev/null || true)"
-        fi
-        hist=$(jq -c --arg q "$sent" '. + [{role: "user", content: $q}]' <<<"$hist")
-        payload=$(jq -nc --arg m "$model" --arg s "$sys" --argjson h "$hist" '{model: $m, messages: ([{role: "system", content: $s}] + $h)}')
-        hdr=$(mktemp)   # header file keeps the key out of the process list
-        printf 'Authorization: Bearer %s\n' "$key" >"$hdr"
-        echo "Asking $model..."
-        out=$(curl -sS --max-time 120 https://openrouter.ai/api/v1/chat/completions \
-            -H @"$hdr" -H 'Content-Type: application/json' -d "$payload" 2>&1) || true
-        rm -f "$hdr"
-        out=$(jq -r '.choices[0].message.content // .error.message // "No reply from OpenRouter."' <<<"$out" 2>/dev/null || echo "Bad reply: $out")
-        hist=$(jq -c --arg a "$out" '. + [{role: "assistant", content: $a}] | .[-10:]' <<<"$hist")
-        hdr=$(mktemp)
-        printf 'Q: %s\n\n%s\n' "$q" "$out" | fold -s -w $((W - 6)) >"$hdr"
-        whiptail --title "$TITLE" --scrolltext --textbox "$hdr" 22 "$W"
-        rm -f "$hdr"
-    done
-}
-
-# First-run form: API key, then model. Returns 1 if cancelled or the key is empty.
-ai_setup() {
-    local k m
-    k=$(wt --passwordbox "OpenRouter API key (stored in $AI_CFG, root only):" 8 "$W") || return 1
-    [[ -n $k ]] || return 1
-    m=$(wt --inputbox "OpenRouter model ID:" 8 "$W" "$(ai_model)") || return 1
-    ai_set OPENROUTER_API_KEY "$k"
-    ai_set OPENROUTER_MODEL "${m:-$AI_MODEL_DEFAULT}"
-}
-
-ai() {
-    local choice k
-    [[ -n $(ai_get OPENROUTER_API_KEY) ]] || ai_setup || return 0
-    while true; do
-        k="not set"; [[ -n $(ai_get OPENROUTER_API_KEY) ]] && k="set"
-        choice=$(wt --menu "Ask AI (OpenRouter):" 12 "$W" 3 \
-            chat "Ask a question" \
-            key "API key ($k)" \
-            model "Model: $(ai_model)") || return 0
-        case $choice in
-            chat) ai_chat ;;
-            key)
-                k=$(wt --passwordbox "OpenRouter API key (stored in $AI_CFG, root only):" 8 "$W") || continue
-                if [[ -n $k ]]; then ai_set OPENROUTER_API_KEY "$k"; fi ;;
-            model)
-                k=$(wt --inputbox "OpenRouter model ID:" 8 "$W" "$(ai_model)") || continue
-                ai_set OPENROUTER_MODEL "${k:-$AI_MODEL_DEFAULT}" ;;
-        esac
-    done
-}
-
 # --- Swap memory: only ever manages /swapfile ---
 SWAPFILE=/swapfile
 
@@ -1307,7 +1362,7 @@ main() {
     fi
     local choice
     while true; do
-        choice=$(wt --menu "$(server_summary)" 23 "$W" 12 \
+        choice=$(wt --menu "$(server_summary)" 22 "$W" 11 \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
@@ -1317,9 +1372,8 @@ main() {
             7 "Migrate folder to/from another server (rsync/scp)" \
             8 "SSH key for GitHub/Bitbucket" \
             9 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            10 "Ask AI (OpenRouter chatbot)" \
-            11 "Swap memory (add, remove)" \
-            12 "Exit") || exit 0
+            10 "Swap memory (add, remove)" \
+            11 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -1330,9 +1384,8 @@ main() {
             7) migrate ;;
             8) ssh_key ;;
             9) crontab_manager ;;
-            10) ai ;;
-            11) swap_menu ;;
-            12) exit 0 ;;
+            10) swap_menu ;;
+            11) exit 0 ;;
         esac
     done
 }
