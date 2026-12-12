@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.26.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.26.2"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1633,7 +1633,7 @@ main() {
     local choice
     while true; do
         # HDR rows are section headers; picking one does nothing.
-        choice=$(wt --menu "$(server_summary)" 0 "$W" 15 \
+        choice=$(wt --menu "$(server_summary)" 0 "$W" 14 \
             HDR "== Sites ==" \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
@@ -1641,27 +1641,25 @@ main() {
             4 "SSL certificates" \
             HDR "== Server ==" \
             5 "Applications (web servers, PHP, databases, Redis, Node)" \
-            6 "PHP settings (upload, memory, timeout)" \
-            7 "Swap memory (add, remove)" \
+            6 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
-            8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
-            9 "Migrate folder to/from another server (rsync/scp)" \
-            10 "SSH key for GitHub/Bitbucket" \
-            11 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            12 "Exit") || exit 0
+            7 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
+            8 "Migrate folder to/from another server (rsync/scp)" \
+            9 "SSH key for GitHub/Bitbucket" \
+            10 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            11 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
             5) applications ;;
-            6) php_settings ;;
-            7) swap_menu ;;
-            8) plugins ;;
-            9) migrate ;;
-            10) ssh_key ;;
-            11) crontab_manager ;;
-            12) exit 0 ;;
+            6) swap_menu ;;
+            7) plugins ;;
+            8) migrate ;;
+            9) ssh_key ;;
+            10) crontab_manager ;;
+            11) exit 0 ;;
         esac
     done
 }
