@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.26.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.26.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1632,18 +1632,18 @@ main() {
     fi
     local choice
     while true; do
-        # "-" rows are section headers; picking one does nothing.
+        # HDR rows are section headers; picking one does nothing.
         choice=$(wt --menu "$(server_summary)" 0 "$W" 15 \
-            - "--- Sites ---" \
+            HDR "== Sites ==" \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
-            - "--- Server ---" \
+            HDR "== Server ==" \
             5 "Applications (web servers, PHP, databases, Redis, Node)" \
             6 "PHP settings (upload, memory, timeout)" \
             7 "Swap memory (add, remove)" \
-            - "--- Tools ---" \
+            HDR "== Tools ==" \
             8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
             9 "Migrate folder to/from another server (rsync/scp)" \
             10 "SSH key for GitHub/Bitbucket" \
