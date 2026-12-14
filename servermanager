@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.26.2"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.27.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -795,10 +795,17 @@ app_def() {
         redis) NAME=Redis DESC="cache and queues" BIN=redis-server SVCS="redis-server redis" DEB=redis-server RHEL=redis EXT=redis ;;
         memcached) NAME=Memcached DESC="cache" BIN=memcached SVCS=memcached DEB=memcached RHEL=memcached EXT=memcached ;;
         node) NAME="Node.js" DESC="JavaScript runtime with npm" BIN=node VERARG=-v ;;
+        python) NAME=Python DESC="Python 3 with pip and venv" BIN=python3 DEB="python3 python3-pip python3-venv" RHEL="python3 python3-pip" ;;
     esac
 }
 
-app_installed() { local b; for b in $BIN; do command -v "$b" >/dev/null && return 0; done; return 1; }
+app_installed() {
+    local b
+    # Distros ship python3 without pip or venv, so it only counts as installed with both.
+    [[ $BIN != python3 ]] || { command -v pip3 >/dev/null && python3 -c 'import ensurepip' 2>/dev/null; } || return 1
+    for b in $BIN; do command -v "$b" >/dev/null && return 0; done
+    return 1
+}
 
 app_version() {
     local b
@@ -825,7 +832,8 @@ app_install() {
     if [[ $key == node ]]; then
         what="install Node.js 22 with npm (NodeSource)$(command -v node >/dev/null && echo ", replacing the Node $(node -v) that is here")"
     else
-        what="install $([[ $OS == debian ]] && echo "${DEB%%|*}" || echo "${RHEL%%|*}")${DESC:+ ($DESC)}"$'\n'"- start it now and on boot"
+        what="install $([[ $OS == debian ]] && echo "${DEB%%|*}" || echo "${RHEL%%|*}")${DESC:+ ($DESC)}"
+        [[ -z $SVCS$EXT && $key != php ]] || what+=$'\n'"- start it now and on boot"
         [[ -z $EXT ]] || what+=$'\n'"- install the PHP $EXT extension and restart PHP"
     fi
     if [[ $key == nginx ]] && port80_busy; then
@@ -868,6 +876,7 @@ app_status() {
     [[ -z $svc ]] || t+="\nService: $svc ($(systemctl is-active "$svc" 2>/dev/null || true), on boot: $(systemctl is-enabled "$svc" 2>/dev/null || true))"
     [[ -z $EXT ]] || t+="\nPHP $EXT extension: $(php_has_ext "$EXT" && echo loaded || echo "not loaded")"
     [[ $1 != node ]] || t+="\nnpm: $(npm -v 2>/dev/null || echo "not installed")"
+    [[ $1 != python ]] || t+="\npip: $(pip3 --version 2>/dev/null | awk '{ print $2 }')"
     [[ $1 != php ]] || t+="\nphp.ini (Apache): $(php_ini)"
     msg "$NAME\n\n$t"
 }
@@ -908,11 +917,11 @@ applications() {
     local key items choice
     while true; do
         items=()
-        for key in apache nginx php mysql postgres redis memcached node; do
+        for key in apache nginx php mysql postgres redis memcached node python; do
             app_def "$key"
             items+=("$key" "$NAME, $DESC ($(app_installed && app_version || echo "not installed"))")
         done
-        choice=$(wt --menu "Applications:" 18 "$W" 8 "${items[@]}") || return 0
+        choice=$(wt --menu "Applications:" 19 "$W" 9 "${items[@]}") || return 0
         app_page "$choice"
     done
 }
@@ -1640,7 +1649,7 @@ main() {
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
             HDR "== Server ==" \
-            5 "Applications (web servers, PHP, databases, Redis, Node)" \
+            5 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
             6 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
             7 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
