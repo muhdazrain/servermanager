@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.27.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.28.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -114,6 +114,12 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(sql_str mysql "a'b\\c") == "'a\\'b\\\\c'" && $(sql_str postgres "a'b\\c") == "'a''b\\c'" ]] || { echo "FAIL: sql_str"; exit 1; }
     for d in app user_1 _x; do valid_ident "$d" || { echo "FAIL: ident $d should be valid"; exit 1; }; done
     for d in 'a-b' '1abc' 'a;b' ''; do ! valid_ident "$d" || { echo "FAIL: ident $d should be invalid"; exit 1; }; done
+    d=$(mktemp -d)
+    ln -s "$PYENV/versions/3.9.25/bin/python3" "$d/python"
+    : >"$d/pip"
+    [[ $(python_default "$d/python") == 3.9.25 && -z $(python_default "$d/pip") ]] || { echo "FAIL: python_default"; exit 1; }
+    our_link "$d/python" && our_link "$d/none" && ! our_link "$d/pip" || { echo "FAIL: our_link"; exit 1; }
+    rm -rf "$d"
     echo "selftest OK"
 }
 
@@ -877,6 +883,7 @@ app_status() {
     [[ -z $EXT ]] || t+="\nPHP $EXT extension: $(php_has_ext "$EXT" && echo loaded || echo "not loaded")"
     [[ $1 != node ]] || t+="\nnpm: $(npm -v 2>/dev/null || echo "not installed")"
     [[ $1 != python ]] || t+="\npip: $(pip3 --version 2>/dev/null | awk '{ print $2 }')"
+    [[ $1 != python ]] || t+="\npython command: $(python_default | grep . || echo "system default")"
     [[ $1 != php ]] || t+="\nphp.ini (Apache): $(php_ini)"
     msg "$NAME\n\n$t"
 }
@@ -896,6 +903,7 @@ app_page() {
         fi
         case $key in
             php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version") ;;
+            python) items+=(version "Switch Python version (3.6 - 3.15)") ;;
             mysql | postgres) items+=(users "Manage users and databases") ;;
         esac
         choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
@@ -907,7 +915,7 @@ app_page() {
                     if systemctl stop "$svc"; then msg "$svc stopped."; else msg "$svc: stop failed. See the terminal output."; fi
                 fi ;;
             settings) php_settings ;;
-            version) php_version ;;
+            version) if [[ $key == python ]]; then python_version; else php_version; fi ;;
             users) db_users "$key" ;;
         esac
     done
@@ -923,6 +931,89 @@ applications() {
         done
         choice=$(wt --menu "Applications:" 19 "$W" 9 "${items[@]}") || return 0
         app_page "$choice"
+    done
+}
+
+# --- Python version switch ---
+# Other versions are built with pyenv into $PYENV and only the "python" and "pip" commands point at them.
+# The system python3 is never touched: apt, dnf and certbot run on it.
+PYENV=/opt/pyenv
+PYTHON_VERSIONS=(3.15 3.14 3.13 3.12 3.11 3.10 3.9 3.8 3.7 3.6)
+
+# Full version the "python" link points at, empty when we haven't set one.
+python_default() {
+    local t
+    t=$(readlink "${1:-/usr/local/bin/python}" 2>/dev/null || true)
+    [[ $t == "$PYENV"/versions/* ]] || return 0
+    t=${t#"$PYENV"/versions/}
+    echo "${t%%/*}"
+}
+
+# True when the path is free or is a link we made, so nothing someone else installed gets replaced.
+our_link() { [[ ! -e $1 && ! -L $1 ]] || [[ $(readlink "$1" 2>/dev/null) == "$PYENV"/* ]]; }
+
+# Newest build of 3.x in $PYENV, empty when there is none.
+python_built() {
+    local f
+    for f in "$PYENV/versions/$1".*/bin/python3; do [[ ! -x $f ]] || { f=${f%/bin/python3}; echo "${f##*/}"; }; done | sort -V | tail -1
+}
+
+python_build() {
+    local v=$1 full deps
+    if [[ $OS == debian ]]; then
+        deps=(git make build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libncurses-dev libffi-dev liblzma-dev xz-utils)
+    else
+        deps=(git gcc make patch zlib-devel bzip2 bzip2-devel readline-devel sqlite sqlite-devel openssl-devel libffi-devel xz-devel ncurses-devel)
+    fi
+    step "Install build tools"
+    pkg_install "${deps[@]}" || return 1
+    step "Get pyenv"
+    if [[ -d $PYENV/.git ]]; then
+        git -C "$PYENV" pull --ff-only -q || true
+    else
+        git clone -q --depth 1 https://github.com/pyenv/pyenv "$PYENV" || return 1
+    fi
+    full=$(PYENV_ROOT=$PYENV "$PYENV/bin/pyenv" latest --known "$v") || return 1
+    step "Build Python $full (several minutes)"
+    PYENV_ROOT=$PYENV "$PYENV/bin/pyenv" install --skip-existing "$full"
+}
+
+python_version() {
+    local v cur full state items pick cmd note
+    while true; do
+        cur=$(python_default)
+        items=()
+        for v in "${PYTHON_VERSIONS[@]}"; do
+            state="not installed"
+            [[ -z $(python_built "$v") ]] || state="installed"
+            [[ $cur != "$v".* ]] || state="default"
+            items+=("$v" "Python $v ($state)")
+        done
+        items+=(system "No default from here: remove the python and pip links")
+        pick=$(wt --menu "Version of the \"python\" command (now: ${cur:-system default}).\nThe system python3 stays as it is." 21 "$W" 11 "${items[@]}") || return 0
+        if [[ $pick == system ]]; then
+            for cmd in python pip; do
+                [[ -z $(python_default "/usr/local/bin/$cmd") ]] || rm -f "/usr/local/bin/$cmd"
+            done
+            msg "The python and pip links made here are removed."
+            continue
+        fi
+        full=$(python_built "$pick")
+        if [[ -z $full ]]; then
+            wt --yesno "Install Python $pick? This will:\n\n- install the compiler and libraries needed to build it\n- download pyenv to $PYENV\n- build Python $pick from source (several minutes)\n- point the python and pip commands at it\n\nThe system python3 is not changed. Versions before 3.10 are end of life, and old ones may fail to build on a new OS." 18 "$W" || continue
+            python_build "$pick" || { msg "Installing Python $pick failed. Nothing was switched. See the terminal output."; continue; }
+            full=$(python_built "$pick")
+            [[ -n $full ]] || { msg "Python $pick was not found after the build."; continue; }
+        fi
+        note=""
+        for cmd in python pip; do
+            if our_link "/usr/local/bin/$cmd"; then
+                ln -sfn "$PYENV/versions/$full/bin/${cmd/%python/python3}" "/usr/local/bin/$cmd"
+            else
+                note+="\n/usr/local/bin/$cmd was not made here, so it was left alone."
+            fi
+        done
+        msg "Python $full is ready: $PYENV/versions/$full/bin/python3$note\n\nFor an app: python -m venv .venv"
     done
 }
 
