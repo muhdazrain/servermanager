@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.32.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.32.2"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -586,12 +586,13 @@ browsershot() {
     trap on_error ERR
     node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
     [[ -n $node_major && $node_major -ge 20 ]] || install_node22
-    if [[ ! -d "$(npm root -g)/puppeteer" ]]; then
+    # Run this npm's own puppeteer: an older one in another prefix may come first in PATH.
+    pptr="$(npm prefix -g)/bin/puppeteer"
+    # The package folder can be there without its command (a broken or partial install); installing again restores it.
+    if [[ ! -d "$(npm root -g)/puppeteer" || ! -x $pptr ]]; then
         step "npm install -g puppeteer"
         PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
     fi
-    # Run this npm's own puppeteer: an older one in another prefix may come first in PATH.
-    pptr="$(npm prefix -g)/bin/puppeteer"
     if [[ -z $(chrome_path "$web_cache") ]]; then
         step "Install Chrome for puppeteer"
         # A download that stopped halfway leaves folders without the binary, which puppeteer won't overwrite.
