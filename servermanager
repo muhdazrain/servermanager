@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.30.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.32.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -119,6 +119,12 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
         && ${f#*Other installed} == $'\n  [x] sodium' ]] || { echo "FAIL: php_ext_report"; echo "$f"; exit 1; }
     [[ $(php_ext_pkg pdo_mysql debian) == mysql && $(php_ext_pkg pdo_mysql rhel) == mysqlnd && $(php_ext_pkg dom rhel) == xml \
         && $(php_ext_pkg ctype debian) == common && $(php_ext_pkg gmp debian) == gmp ]] || { echo "FAIL: php_ext_pkg"; exit 1; }
+    d=$(mktemp -d)
+    mkdir -p "$d/chrome/linux-99.0/chrome-linux64" "$d/chrome/linux-131.0/chrome-linux64"
+    touch "$d/chrome/linux-99.0/chrome-linux64/chrome" "$d/chrome/linux-131.0/chrome-linux64/chrome"
+    [[ $(chrome_path "$d") == "$d/chrome/linux-131.0/chrome-linux64/chrome" && -z $(chrome_path "$d/none") ]] \
+        || { echo "FAIL: chrome_path"; exit 1; }
+    rm -rf "$d"
     echo "selftest OK"
 }
 
@@ -564,12 +570,15 @@ install_node22() {
     fi
 }
 
+# Newest Chrome binary in a puppeteer cache (chrome/linux-<version>/chrome-linux64/chrome).
+chrome_path() { find "$1" -type f -name chrome 2>/dev/null | sort -V | tail -n 1 || true; }
+
 browsershot() {
     local web_cache todo node_major pptr
     web_cache="$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer"
     todo=$(browsershot_todo "$web_cache")
     if [[ -z $todo ]]; then
-        msg "Browsershot is installed.\n\nNode:      $(node -v)\nPuppeteer: $(npm root -g)/puppeteer\nChrome:    $web_cache"
+        msg "Browsershot is installed.\n\nNode:      $(node -v)\nPuppeteer: $(npm root -g)/puppeteer\nChrome:    $(chrome_path "$web_cache")"
         return 0
     fi
     wt --yesno "Install Browsershot (PDF with spatie/laravel-pdf)? This will:\n\n- ${todo//$'\n'/$'\n'- }" 16 "$W" || return 0
@@ -596,7 +605,7 @@ browsershot() {
         chown -R "$WEB_USER": "$(dirname "$web_cache")"
     fi
     trap - ERR
-    msg "Browsershot installed.\n\nNode: $(node -v)\nChrome: $web_cache"
+    msg "Browsershot installed.\n\nNode: $(node -v)\nChrome: $(chrome_path "$web_cache")"
 }
 
 # PM2 process manager for Node apps, started on boot as the user who ran servermanager.
@@ -1151,7 +1160,8 @@ plugin_paths() {
     row GD "$(ext_path gd)"
     row Imagick "$(ext_path imagick)"
     row DOM "$(ext_path dom)"
-    row Puppeteer "$([[ -d $(npm root -g 2>/dev/null || echo /none)/puppeteer ]] && echo "$(npm root -g)/puppeteer; Chrome $web_home/.cache/puppeteer")"
+    row Puppeteer "$([[ -d $(npm root -g 2>/dev/null || echo /none)/puppeteer ]] && echo "$(npm root -g)/puppeteer")"
+    row Chrome "$(chrome_path "$web_home/.cache/puppeteer")"
     row pdf-lib "$([[ -d $(npm root -g 2>/dev/null || echo /none)/pdf-lib ]] && echo "$(npm root -g)/pdf-lib")"
     row PM2 "$(command -v pm2 || true)"
     for line in "${ESSENTIALS[@]}"; do
@@ -1717,6 +1727,7 @@ server_summary() {
     local my=mysqld
     command -v mysqld >/dev/null || my=mariadbd
     echo "PHP: $(tool_version php -v)   MySQL: $(tool_version "$my" --version)   PostgreSQL: $(tool_version psql --version)"
+    echo "Python: $(tool_version python3 --version)   Node: $(tool_version node -v)   npm: $(tool_version npm -v)"
 }
 
 main() {
@@ -1728,10 +1739,13 @@ main() {
     else
         self_update "$@"
     fi
-    local choice
+    local choice rows
     while true; do
+        # The menu scrolls on a short terminal, so the box and its buttons stay on screen.
+        rows=$(tput lines 2>/dev/null || echo 25)
+        ((rows = rows > 25 ? 14 : rows - 11, rows < 4)) && rows=4
         # HDR rows are section headers; picking one does nothing.
-        choice=$(wt --menu "$(server_summary)" 0 "$W" 14 \
+        choice=$(wt --menu "$(server_summary)" 0 "$W" "$rows" \
             HDR "== Sites ==" \
             1 "Deploy new site" \
             2 "Find site (vhost, SSL, folder)" \

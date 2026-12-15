@@ -22,7 +22,7 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
-The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, swap) and **Tools** (plugins, migrate, SSH key, crontab). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB and PostgreSQL versions ("not installed" when missing; PostgreSQL is the `psql` version).
+The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, swap) and **Tools** (plugins, migrate, SSH key, crontab). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site**, then:
