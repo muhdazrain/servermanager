@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.28.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.29.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -117,6 +117,8 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     f=$(php_ext_report $'[PHP Modules]\ncurl\nPDO\nsodium\nZend OPcache\n\n[Zend Modules]\nZend OPcache')
     [[ $f == *"[x] curl"* && $f == *"[x] pdo"$'\n'* && $f == *"[ ] gmp"* && $f == *"[x] opcache"* \
         && ${f#*Other installed} == $'\n  [x] sodium' ]] || { echo "FAIL: php_ext_report"; echo "$f"; exit 1; }
+    [[ $(php_ext_pkg pdo_mysql debian) == mysql && $(php_ext_pkg pdo_mysql rhel) == mysqlnd && $(php_ext_pkg dom rhel) == xml \
+        && $(php_ext_pkg ctype debian) == common && $(php_ext_pkg gmp debian) == gmp ]] || { echo "FAIL: php_ext_pkg"; exit 1; }
     echo "selftest OK"
 }
 
@@ -685,14 +687,31 @@ pkg_install() {
 
 # Install a PHP extension (redis, memcached) for the PHP version Apache uses, then restart PHP.
 # Returns non-zero when no package name worked, so callers can point to the pure-PHP alternative.
-php_has_ext() { grep -qix "$1" <<<"$(php -m 2>/dev/null)"; }
+# php -m calls OPcache "Zend OPcache".
+php_has_ext() { grep -qixE "(Zend )?$1" <<<"$(php -m 2>/dev/null)"; }
+
+PHP_EXT_REQUIRED="ctype curl dom fileinfo filter hash mbstring openssl pcre pdo session tokenizer xml"
+PHP_EXT_COMMON="pdo_mysql pdo_pgsql pdo_sqlite bcmath gmp intl gd imagick exif zip redis memcached pcntl posix opcache"
+
+# Package suffix (php<v>-<suffix> / php-<suffix>) that provides extension $1 on OS $2.
+php_ext_pkg() {
+    case $1 in
+        dom | xml) echo xml ;;
+        pdo_pgsql) echo pgsql ;;
+        pdo_mysql) [[ $2 == debian ]] && echo mysql || echo mysqlnd ;;
+        pdo_sqlite) [[ $2 == debian ]] && echo sqlite3 || echo pdo ;;
+        pdo) [[ $2 == debian ]] && echo common || echo pdo ;;
+        posix) [[ $2 == debian ]] && echo common || echo process ;;
+        ctype | fileinfo | filter | hash | openssl | pcre | session | tokenizer | exif | pcntl) echo common ;;
+        *) echo "$1" ;;
+    esac
+}
 
 # Text of the extensions list, from the output of php -m: what Laravel requires, what Laravel apps
 # commonly use, then whatever else is loaded.
 php_ext_report() {
     local loaded=$1 group title e mark seen="" other=""
-    for group in "Required by Laravel:ctype curl dom fileinfo filter hash mbstring openssl pcre pdo session tokenizer xml" \
-        "Commonly used with Laravel:pdo_mysql pdo_pgsql pdo_sqlite bcmath gmp intl gd imagick exif zip redis memcached pcntl posix opcache"; do
+    for group in "Required by Laravel:$PHP_EXT_REQUIRED" "Commonly used with Laravel:$PHP_EXT_COMMON"; do
         title=${group%%:*}
         printf '%s\n' "$title"
         for e in ${group#*:}; do
@@ -720,18 +739,38 @@ php_extensions() {
 Scroll with the arrow keys, Tab to reach OK.
 
 $(php_ext_report "$(php -m 2>/dev/null)")" "$(tput lines 2>/dev/null | awk '{ print ($1 > 12 ? $1 - 4 : 20) }')" "$W" || true
+    php_ext_add
+}
+
+# Checklist of the listed extensions that are missing; installs the checked ones.
+php_ext_add() {
+    local e items=() picked failed="" loaded
+    loaded=$(php -m 2>/dev/null)
+    for e in $PHP_EXT_REQUIRED $PHP_EXT_COMMON; do
+        grep -qixE "(Zend )?$e" <<<"$loaded" && continue
+        if [[ " $PHP_EXT_REQUIRED " == *" $e "* ]]; then items+=("$e" "Required by Laravel" OFF)
+        else items+=("$e" "Commonly used with Laravel" OFF); fi
+    done
+    ((${#items[@]})) || return 0
+    picked=$(wt --checklist "Missing extensions. Space checks, Enter installs the checked ones:" 22 "$W" 14 "${items[@]}") || return 0
+    picked=${picked//\"/}
+    [[ -n $picked ]] || return 0
+    for e in $picked; do
+        php_ext_install "$e" "$(php_ext_pkg "$e" "$OS")" || failed+=" $e"
+    done
+    if [[ -z $failed ]]; then msg "Installed: $picked"; else msg "Couldn't install:$failed\n\nSee the terminal output."; fi
 }
 
 php_ext_install() {
-    local ext=$1 v cand fpm cands
+    local ext=$1 pkg=${2:-$1} v cand fpm cands
     v=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)
     php_has_ext "$ext" && return 0
     if [[ $OS == debian ]]; then
-        cands=("php$v-$ext" "php-$ext")
+        cands=("php$v-$pkg" "php-$pkg")
         # Stale lists (or an unaccepted PPA label change) hide php<v>-* packages.
         apt-get update --allow-releaseinfo-change || true
     else
-        cands=("php-pecl-$ext" "php-pecl-${ext}6" "php-pecl-${ext}5" "php-$ext")
+        cands=("php-pecl-$pkg" "php-pecl-${pkg}6" "php-pecl-${pkg}5" "php-$pkg")
     fi
     for cand in "${cands[@]}"; do
         step "Install $cand"
@@ -933,7 +972,7 @@ app_page() {
             if [[ $state == active ]]; then items+=(stop "Stop $svc"); else items+=(start "Start $svc"); fi
         fi
         case $key in
-            php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version" extensions "Extensions: installed or not") ;;
+            php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version" extensions "Extensions: list and install") ;;
             mysql | postgres) items+=(users "Manage users and databases") ;;
         esac
         choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
