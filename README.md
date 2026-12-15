@@ -22,6 +22,8 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
+Press **Esc** on any screen to go back; on the main menu it exits. Tab moves between a list and its buttons.
+
 The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, swap) and **Tools** (plugins, migrate, SSH key, crontab). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB and PostgreSQL versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).

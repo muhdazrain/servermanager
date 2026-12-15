@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.29.1"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.29.2"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -129,7 +129,8 @@ W=$(( $(tput cols 2>/dev/null || echo 80) - 6 ))
 ((W < 60)) && W=60
 
 wt() { whiptail --title "$TITLE" "$@" 3>&1 1>&2 2>&3; }
-msg() { whiptail --title "$TITLE" --msgbox "$1" 0 0; }
+# Esc makes whiptail return 255. On a box with nothing to answer that just closes it, so don't let set -e exit.
+msg() { whiptail --title "$TITLE" --msgbox "$1" 0 0 || true; }
 step() { STEP=$1; printf '\n\033[1;34m==> %s\033[0m\n' "$1"; }
 
 on_error() {
@@ -738,7 +739,7 @@ php_extensions() {
     wt --scrolltext --msgbox "PHP $v extensions (command line). [x] installed, [ ] not installed.
 Scroll with the arrow keys, Tab to reach OK.
 
-$(php_ext_report "$(php -m 2>/dev/null)")" "$(tput lines 2>/dev/null | awk '{ print ($1 > 12 ? $1 - 4 : 20) }')" "$W" || true
+$(php_ext_report "$(php -m 2>/dev/null)")" "$(tput lines 2>/dev/null | awk '{ print ($1 > 12 ? $1 - 4 : 20) }')" "$W" || return 0
     php_ext_add
 }
 
@@ -1110,7 +1111,7 @@ db_users() {
             list)
                 tmp=$(mktemp)
                 { echo "Users:"; db_accounts "$eng" 2>&1 | sed 's/^/  /'; echo; echo "Databases:"; db_databases "$eng" 2>&1 | sed 's/^/  /'; } >"$tmp" || true
-                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 20 "$W"
+                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 20 "$W" || true
                 rm -f "$tmp" ;;
             add) db_user_add "$eng" ;;
             password)
@@ -1164,7 +1165,7 @@ show_plugin_paths() {
     local tmp
     tmp=$(mktemp)
     plugin_paths >"$tmp"
-    whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W"
+    whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W" || true
     rm -f "$tmp"
 }
 
@@ -1613,7 +1614,7 @@ crontab_manager() {
                 tmp=$(mktemp)
                 cron_list >"$tmp"
                 [[ -s $tmp ]] || echo "(empty)" >"$tmp"
-                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W"
+                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W" || true
                 rm -f "$tmp" ;;
             *)
                 if cron_has_schedule "$choice"; then
