@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.32.2"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.32.3"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -124,6 +124,10 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     touch "$d/chrome/linux-99.0/chrome-linux64/chrome" "$d/chrome/linux-131.0/chrome-linux64/chrome"
     [[ $(chrome_path "$d") == "$d/chrome/linux-131.0/chrome-linux64/chrome" && -z $(chrome_path "$d/none") ]] \
         || { echo "FAIL: chrome_path"; exit 1; }
+    rm -rf "$d"
+    d=$(mktemp -d)
+    ln -s /root/.cache/puppeteer "$d/link"
+    cache_in_root "$d/link" && ! cache_in_root "$d" || { echo "FAIL: cache_in_root"; exit 1; }
     rm -rf "$d"
     echo "selftest OK"
 }
@@ -546,12 +550,16 @@ self_update() {
 # Browsershot (spatie/laravel-pdf): Node 20+, a global puppeteer and a Chrome it can find.
 # Chrome goes in the web user's home cache, where puppeteer looks by default when PHP runs as that user.
 # shortcut: processes running as another user (root, your SSH user) won't find it; use ->setChromePath() there if needed.
+# A puppeteer cache that links into /root: Chrome is there, but the web user can't get in to run it.
+cache_in_root() { [[ $(readlink "$1" 2>/dev/null) == /root/* ]]; }
+
 browsershot_todo() {
     local web_cache=$1 node_major
     node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/' || true)
     [[ -n $node_major ]] || echo "install Node.js 22 (NodeSource)"
     [[ -z $node_major || $node_major -ge 20 ]] || echo "upgrade Node.js $node_major -> 22 (NodeSource; puppeteer needs 20+). Affects everything on this server that uses node."
     [[ -d "$(npm root -g 2>/dev/null || echo /none)/puppeteer" ]] || echo "npm install -g puppeteer"
+    ! cache_in_root "$web_cache" || echo "replace the link $web_cache -> $(readlink "$web_cache") with a real folder ($WEB_USER can't run Chrome from /root)"
     [[ -n $(chrome_path "$web_cache") ]] || echo "Chrome for puppeteer in $web_cache"
     return 0
 }
@@ -593,6 +601,8 @@ browsershot() {
         step "npm install -g puppeteer"
         PUPPETEER_SKIP_DOWNLOAD=1 npm install -g puppeteer
     fi
+    # Only the link goes; root's own cache stays.
+    ! cache_in_root "$web_cache" || rm "$web_cache"
     if [[ -z $(chrome_path "$web_cache") ]]; then
         step "Install Chrome for puppeteer"
         # A download that stopped halfway leaves folders without the binary, which puppeteer won't overwrite.
