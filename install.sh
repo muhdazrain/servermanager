@@ -111,6 +111,28 @@ else
     fi
 fi
 
+# Composer packages (brick/math) are slow without GMP. Checked apart from the list above, so servers
+# that already had PHP get it too. A failure here doesn't stop the install.
+if ! php -r 'exit(extension_loaded("gmp") ? 0 : 1);'; then
+    if [[ $OS == debian ]]; then
+        gmp="php$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')-gmp"
+    else
+        gmp=php-gmp
+    fi
+    echo "  missing:  PHP gmp extension -> $gmp"
+    if { [[ $OS == debian ]] && apt-get install -y "$gmp"; } || { [[ $OS != debian ]] && dnf install -y "$gmp"; }; then
+        if [[ $OS == debian ]]; then
+            systemctl try-restart 'php*-fpm.service' || true
+            systemctl reload apache2 || true
+        else
+            systemctl try-restart php-fpm || true
+            systemctl reload httpd || true
+        fi
+    else
+        echo "Could not install $gmp, continuing without it."
+    fi
+fi
+
 # BASH_SOURCE is empty when piped through curl, so only then download.
 src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/servermanager"
 if [[ -n ${BASH_SOURCE[0]:-} && -f $src ]]; then

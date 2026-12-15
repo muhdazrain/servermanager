@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.27.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.28.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -114,6 +114,9 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(sql_str mysql "a'b\\c") == "'a\\'b\\\\c'" && $(sql_str postgres "a'b\\c") == "'a''b\\c'" ]] || { echo "FAIL: sql_str"; exit 1; }
     for d in app user_1 _x; do valid_ident "$d" || { echo "FAIL: ident $d should be valid"; exit 1; }; done
     for d in 'a-b' '1abc' 'a;b' ''; do ! valid_ident "$d" || { echo "FAIL: ident $d should be invalid"; exit 1; }; done
+    f=$(php_ext_report $'[PHP Modules]\ncurl\nPDO\nsodium\nZend OPcache\n\n[Zend Modules]\nZend OPcache')
+    [[ $f == *"[x] curl"* && $f == *"[x] pdo"$'\n'* && $f == *"[ ] gmp"* && $f == *"[x] opcache"* \
+        && ${f#*Other installed} == $'\n  [x] sodium' ]] || { echo "FAIL: php_ext_report"; echo "$f"; exit 1; }
     echo "selftest OK"
 }
 
@@ -684,6 +687,41 @@ pkg_install() {
 # Returns non-zero when no package name worked, so callers can point to the pure-PHP alternative.
 php_has_ext() { grep -qix "$1" <<<"$(php -m 2>/dev/null)"; }
 
+# Text of the extensions list, from the output of php -m: what Laravel requires, what Laravel apps
+# commonly use, then whatever else is loaded.
+php_ext_report() {
+    local loaded=$1 group title e mark seen="" other=""
+    for group in "Required by Laravel:ctype curl dom fileinfo filter hash mbstring openssl pcre pdo session tokenizer xml" \
+        "Commonly used with Laravel:pdo_mysql pdo_pgsql pdo_sqlite bcmath gmp intl gd imagick exif zip redis memcached pcntl posix opcache"; do
+        title=${group%%:*}
+        printf '%s\n' "$title"
+        for e in ${group#*:}; do
+            seen+=" $e "
+            # php -m calls OPcache "Zend OPcache".
+            if grep -qixE "(Zend )?$e" <<<"$loaded"; then mark="[x]"; else mark="[ ]"; fi
+            printf '  %s %s\n' "$mark" "$e"
+        done
+        printf '\n'
+    done
+    while IFS= read -r e; do
+        [[ -z $e || $e == \[* ]] && continue
+        e=${e#Zend }
+        grep -qiF " $e " <<<"$seen" && continue
+        seen+=" $e "
+        other+="  [x] $e"$'\n'
+    done <<<"$loaded"
+    printf 'Other installed\n%s' "$other"
+}
+
+php_extensions() {
+    local v
+    v=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)
+    wt --scrolltext --msgbox "PHP $v extensions (command line). [x] installed, [ ] not installed.
+Scroll with the arrow keys, Tab to reach OK.
+
+$(php_ext_report "$(php -m 2>/dev/null)")" "$(tput lines 2>/dev/null | awk '{ print ($1 > 12 ? $1 - 4 : 20) }')" "$W" || true
+}
+
 php_ext_install() {
     local ext=$1 v cand fpm cands
     v=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)
@@ -787,8 +825,8 @@ app_def() {
         apache) NAME=Apache DESC="web server" BIN=$APACHECTL SVCS=$HTTPD VERARG=-v DEB=apache2 RHEL="httpd mod_ssl" ;;
         nginx) NAME=Nginx DESC="web server, shares ports 80/443 with Apache" BIN=nginx SVCS=nginx VERARG=-v DEB=nginx RHEL=nginx ;;
         php) NAME=PHP DESC="runs Laravel" BIN=php VERARG=-v
-            DEB="php libapache2-mod-php php-cli php-mbstring php-xml php-curl php-zip php-bcmath php-intl php-gd unzip"
-            RHEL="php php-cli php-fpm php-mbstring php-xml php-bcmath php-intl php-gd php-mysqlnd" ;;
+            DEB="php libapache2-mod-php php-cli php-mbstring php-xml php-curl php-zip php-bcmath php-gmp php-intl php-gd unzip"
+            RHEL="php php-cli php-fpm php-mbstring php-xml php-bcmath php-gmp php-intl php-gd php-mysqlnd" ;;
         mysql) NAME="MySQL / MariaDB" DESC="database" BIN="mysqld mariadbd" SVCS="mysql mysqld mariadb"
             DEB="mysql-server|mariadb-server" RHEL="mysql-server|mariadb-server" ;;
         postgres) NAME=PostgreSQL DESC="database" BIN=psql SVCS=postgresql DEB="postgresql postgresql-contrib" RHEL="postgresql-server postgresql-contrib" ;;
@@ -895,7 +933,7 @@ app_page() {
             if [[ $state == active ]]; then items+=(stop "Stop $svc"); else items+=(start "Start $svc"); fi
         fi
         case $key in
-            php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version") ;;
+            php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version" extensions "Extensions: installed or not") ;;
             mysql | postgres) items+=(users "Manage users and databases") ;;
         esac
         choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
@@ -908,6 +946,7 @@ app_page() {
                 fi ;;
             settings) php_settings ;;
             version) php_version ;;
+            extensions) php_extensions ;;
             users) db_users "$key" ;;
         esac
     done
