@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.32.3"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.33.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -129,6 +129,13 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     ln -s /root/.cache/puppeteer "$d/link"
     cache_in_root "$d/link" && ! cache_in_root "$d" || { echo "FAIL: cache_in_root"; exit 1; }
     rm -rf "$d"
+    [[ $(mysql_cnf root 'a\b"#c') == $'[client]\nuser="root"\npassword="a\\\\b\\"#c"' ]] || { echo "FAIL: mysql_cnf"; mysql_cnf root 'a\b"#c'; exit 1; }
+    for d in 203.0.113.5 10.0.0.0/8 1.2.3.4/32; do valid_ip "$d" || { echo "FAIL: ip $d should be valid"; exit 1; }; done
+    for d in 0.0.0.0 0.0.0.0/0 1.2.3.4/0 256.1.1.1 1.2.3 'a.b.c.d' '1.2.3.4;id'; do ! valid_ip "$d" || { echo "FAIL: ip $d should be invalid"; exit 1; }; done
+    f=$(ufw_allowed <<<$'ufw allow 22/tcp\nufw allow 3306/tcp\nufw allow from 203.0.113.5 to any port 3306 proto tcp\nufw allow from 1.1.1.1 to any port 22 proto tcp')
+    [[ $f == $'any\n203.0.113.5' ]] || { echo "FAIL: ufw_allowed"; echo "$f"; exit 1; }
+    # Database Manager never deletes users or databases. The pattern is split so this line doesn't match itself.
+    if grep -qiE "dr""op +(user|database|schema|role)|dele""te +from|trun""cate" "$0"; then echo "FAIL: the script has SQL that deletes users or databases"; exit 1; fi
     echo "selftest OK"
 }
 
@@ -1000,7 +1007,7 @@ app_page() {
         fi
         case $key in
             php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version" extensions "Extensions: list and install") ;;
-            mysql | postgres) items+=(users "Manage users and databases") ;;
+            postgres) items+=(users "Manage users and databases") ;;
         esac
         choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
         case $choice in
@@ -1041,10 +1048,50 @@ sql_str() {
     printf "'%s'" "$s"
 }
 
-# Run the SQL on stdin as the database admin (MySQL: root over the socket; PostgreSQL: the postgres user).
+# The MySQL login typed in Database Manager, readable by root only.
+MYSQL_CNF=/root/.servermanager-mysql.cnf
+
+# mysql client with the login in option file $1. MariaDB warns when called as "mysql", so prefer its own name.
+# HOME is moved away so a ~/.my.cnf can't override that login.
+mysql_cli() {
+    local cnf=$1
+    shift
+    HOME=/nonexistent "$(command -v mariadb || command -v mysql)" --defaults-extra-file="$cnf" -N -B "$@"
+}
+
+# Option file for a login. MySQL reads backslash escapes there, so escape backslashes and double quotes.
+mysql_cnf() {
+    local u=${1//\\/\\\\} p=${2//\\/\\\\} q='"' e='\"'
+    u=${u//$q/$e} p=${p//$q/$e}
+    printf '[client]\nuser="%s"\npassword="%s"\n' "$u" "$p"
+}
+
+# Use the saved login, or ask for one until it works (Cancel returns 1) and save it.
+mysql_login() {
+    local user pass tmp out
+    if [[ -f $MYSQL_CNF ]]; then
+        out=$(mysql_cli "$MYSQL_CNF" <<<"SELECT 1" 2>&1) && return 0
+        msg "The saved MySQL login didn't work:\n\n$out"
+    fi
+    while true; do
+        user=$(wt --inputbox "MySQL admin username:" 9 "$W" root) || return 1
+        [[ -n $user && $user != *$'\n'* ]] || continue
+        pass=$(wt --passwordbox "Password for $user (leave empty if it has none):" 9 "$W") || return 1
+        tmp=$(mktemp) # mode 600
+        mysql_cnf "$user" "$pass" >"$tmp"
+        if out=$(mysql_cli "$tmp" <<<"SELECT 1" 2>&1); then
+            mv "$tmp" "$MYSQL_CNF"
+            return 0
+        fi
+        rm -f "$tmp"
+        msg "Login failed:\n\n$out"
+    done
+}
+
+# Run the SQL on stdin as the database admin (MySQL: the saved login; PostgreSQL: the postgres user).
 # Stdin keeps passwords out of the process list.
 db_sql() {
-    if [[ $1 == mysql ]]; then mysql -N -B; else (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qAt); fi
+    if [[ $1 == mysql ]]; then mysql_cli "$MYSQL_CNF"; else (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qAt); fi
 }
 
 # One user per line: MySQL "name@host", PostgreSQL "name". System accounts are left out.
@@ -1122,19 +1169,27 @@ db_user_add() {
     db_run "$eng" "$sql" "User $name created${db:+ with database $db}."
 }
 
+db_list() {
+    local tmp
+    tmp=$(mktemp)
+    { echo "Users:"; db_accounts "$1" 2>&1 | sed 's/^/  /'; echo; echo "Databases:"; db_databases "$1" 2>&1 | sed 's/^/  /'; } >"$tmp" || true
+    # A scrolling box keeps the focus on the text, so Enter doesn't close it: only use one for a long list.
+    if (($(wc -l <"$tmp") < $(tput lines 2>/dev/null || echo 24) - 8)); then
+        msg "$(cat "$tmp")"
+    else
+        whiptail --title "$TITLE (Tab then Enter to close)" --scrolltext --textbox "$tmp" 20 "$W" || true
+    fi
+    rm -f "$tmp"
+}
+
 db_users() {
-    local eng=$1 choice tmp
+    local eng=$1 choice items
     while true; do
-        choice=$(wt --menu "$eng: users and databases" 13 "$W" 3 \
-            list "List users and databases" \
-            add "Add a user (and a database)" \
-            password "Change a user's password") || return 0
+        items=(list "List users and databases" add "Add a user (and a database)" password "Change a user's password")
+        [[ $eng != mysql ]] || items+=(remote "Remote access (bind address, IP whitelist)" login "Change the saved MySQL login")
+        choice=$(wt --menu "$eng: users and databases" 15 "$W" 5 "${items[@]}") || return 0
         case $choice in
-            list)
-                tmp=$(mktemp)
-                { echo "Users:"; db_accounts "$eng" 2>&1 | sed 's/^/  /'; echo; echo "Databases:"; db_databases "$eng" 2>&1 | sed 's/^/  /'; } >"$tmp" || true
-                whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 20 "$W" || true
-                rm -f "$tmp" ;;
+            list) db_list "$eng" ;;
             add) db_user_add "$eng" ;;
             password)
                 db_pick "$eng" "Change the password of:" || continue
@@ -1144,7 +1199,158 @@ db_users() {
                 else
                     db_run postgres "ALTER ROLE $(db_acct postgres "$ROW") PASSWORD $(sql_str postgres "$PASS");" "Password changed for $ROW."
                 fi ;;
+            remote) mysql_remote ;;
+            login)
+                if wt --yesno "Forget the saved MySQL login and enter another one?" 8 "$W"; then
+                    rm -f "$MYSQL_CNF"
+                    mysql_login || return 0
+                fi ;;
         esac
+    done
+}
+
+# --- MySQL remote access: bind-address plus firewall rules for port 3306 ---
+
+# IPv4 address or CIDR range. /0 is refused: that's "open to any IP", which has its own entry.
+valid_ip() {
+    local ip=${1%/*} part
+    [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([1-9]|[12][0-9]|3[0-2]))?$ && $ip != 0.0.0.0 ]] || return 1
+    for part in ${ip//./ }; do ((10#$part <= 255)) || return 1; done
+}
+
+# The firewall that is running: ufw, firewalld, or nothing.
+firewall_kind() {
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then echo ufw
+    elif systemctl is-active --quiet firewalld 2>/dev/null; then echo firewalld
+    fi
+}
+
+fw_rich() { printf 'rule family="ipv4" source address="%s" port port="3306" protocol="tcp" accept' "$1"; }
+
+# fw_rule add|delete <ip, range or "any">
+fw_rule() {
+    if [[ $(firewall_kind) == ufw ]]; then
+        local rule=(allow 3306/tcp)
+        [[ $2 == any ]] || rule=(allow from "$2" to any port 3306 proto tcp)
+        if [[ $1 == add ]]; then ufw "${rule[@]}"; else ufw delete "${rule[@]}"; fi
+    else
+        local verb=add
+        [[ $1 == add ]] || verb=remove
+        if [[ $2 == any ]]; then firewall-cmd --permanent "--$verb-port=3306/tcp"
+        else firewall-cmd --permanent "--$verb-rich-rule=$(fw_rich "$2")"; fi
+        firewall-cmd --reload
+    fi
+}
+
+# Who may reach port 3306, one per line: an IP or range, or "any".
+fw_allowed() {
+    case $(firewall_kind) in
+        ufw) ufw show added 2>/dev/null | ufw_allowed ;;
+        firewalld)
+            [[ " $(firewall-cmd --permanent --list-ports) " != *" 3306/tcp "* ]] || echo any
+            firewall-cmd --permanent --list-rich-rules | sed -n 's/.*source address="\([^"]*\)".*port="3306".*accept.*/\1/p' ;;
+    esac
+}
+
+# Parse "ufw show added" for the rules fw_rule makes.
+ufw_allowed() {
+    awk '$1 == "ufw" && $2 == "allow" {
+        if ($3 == "3306/tcp" || $3 == "3306") print "any"
+        else if ($3 == "from" && $5 == "to" && $7 == "port" && $8 == "3306") print $4
+    }'
+}
+
+# Config file that wins over the distro's own bind-address.
+mysql_bind_file() {
+    local d
+    if command -v mariadbd >/dev/null && [[ -d /etc/mysql/mariadb.conf.d ]]; then d=/etc/mysql/mariadb.conf.d
+    elif [[ -d /etc/mysql/mysql.conf.d ]]; then d=/etc/mysql/mysql.conf.d
+    else d=/etc/my.cnf.d; fi
+    echo "$d/zz-servermanager.cnf"
+}
+
+# Listen on address $1. Restarts MySQL; if it won't come back, the old setting is restored.
+mysql_bind() {
+    local f old="" had=0 svc
+    f=$(mysql_bind_file)
+    [[ $(db_sql mysql <<<"SELECT @@bind_address" 2>/dev/null) != "$1" ]] || return 0
+    app_def mysql
+    svc=$(app_service)
+    [[ ! -f $f ]] || { had=1 old=$(cat "$f"); }
+    step "Set bind-address = $1 and restart $svc"
+    printf '# Written by servermanager (Database Manager > MySQL > Remote access).\n[mysqld]\nbind-address = %s\n' "$1" >"$f"
+    chmod 644 "$f"
+    if systemctl restart "$svc"; then return 0; fi
+    if ((had)); then printf '%s\n' "$old" >"$f"; else rm -f "$f"; fi
+    systemctl restart "$svc" || true
+    return 1
+}
+
+# Allow one IP or "any": firewall rule first, then listen on all IPv4 addresses.
+mysql_allow() {
+    local who=$1 fw
+    fw=$(firewall_kind)
+    if [[ -n $fw ]]; then
+        step "Firewall: allow $who to port 3306"
+        fw_rule add "$who" || { msg "The firewall rule couldn't be added. Nothing else was changed."; return 1; }
+    fi
+    if ! mysql_bind 0.0.0.0; then
+        [[ -z $fw ]] || fw_rule delete "$who" || true
+        msg "MySQL didn't restart with the new bind-address, so it was put back. See the terminal output."
+        return 1
+    fi
+}
+
+mysql_remote() {
+    local choice fw bind allowed ip who items
+    while true; do
+        fw=$(firewall_kind)
+        allowed=$(fw_allowed)
+        bind=$(db_sql mysql <<<"SELECT @@bind_address" 2>/dev/null) || bind=unknown
+        choice=$(wt --menu "MySQL listens on: $bind\nFirewall: ${fw:-none running}\nAllowed to port 3306: $(echo ${allowed:-no rules})" 17 "$W" 4 \
+            add "Whitelist an IP address" \
+            any "Open to any IP address" \
+            remove "Remove an allowed IP" \
+            local "Close remote access (this server only)") || return 0
+        case $choice in
+            add)
+                [[ -n $fw ]] || { msg "No firewall is running (ufw or firewalld), so a whitelist can't be enforced: MySQL would be open to everyone. Nothing was changed.\n\nTurn a firewall on first, allowing SSH before anything else."; continue; }
+                ip=$(wt --inputbox "IP address or range to allow (e.g. 203.0.113.5 or 203.0.113.0/24):" 9 "$W") || continue
+                valid_ip "$ip" || { msg "Not a valid IPv4 address or range: $ip"; continue; }
+                wt --yesno "Allow $ip to connect to MySQL?\n\n- firewall: allow $ip to port 3306$(grep -qx any <<<"$allowed" && printf '\n- remove the "open to any IP" rule')\n- MySQL listens on all addresses (restarts it if that changes)" 13 "$W" || continue
+                mysql_allow "$ip" || continue
+                if grep -qx any <<<"$allowed"; then fw_rule delete any || msg "The \"any IP\" rule couldn't be removed. See the terminal output."; fi
+                msg "$ip is allowed.\n\nThe MySQL user also needs that IP (or %) as its host: use \"Add a user\".\nA firewall at your VPS provider may need port 3306 opened too." ;;
+            any)
+                wt --defaultno --yesno "Open MySQL to ANY IP address?\n\nAnyone on the internet can then try to log in. Use strong passwords, or whitelist IPs instead." 12 "$W" || continue
+                mysql_allow any || continue
+                msg "MySQL is open to any IP.${fw:+\n\nFirewall rule added.}\n\nUsers need % (or the client's IP) as their host to connect from outside." ;;
+            remove)
+                items=()
+                for who in $allowed; do items+=("$who" ""); done
+                ((${#items[@]})) || { msg "No firewall rules for port 3306 to remove."; continue; }
+                who=$(wt --menu "Remove which?" 16 "$W" 8 "${items[@]}") || continue
+                wt --yesno "Stop allowing $who to port 3306?" 8 "$W" || continue
+                step "Firewall: remove $who"
+                if fw_rule delete "$who"; then msg "Removed $who."; else msg "Couldn't remove it. See the terminal output."; fi ;;
+            local)
+                wt --yesno "Close remote access?\n\n- MySQL listens on 127.0.0.1 only (restarts it)\n- remove the firewall rules for port 3306\n\nApps on this server keep working if they use localhost or 127.0.0.1." 13 "$W" || continue
+                mysql_bind 127.0.0.1 || { msg "MySQL didn't restart, so the setting was put back. See the terminal output."; continue; }
+                for who in $allowed; do fw_rule delete "$who" || true; done
+                msg "MySQL now accepts connections from this server only." ;;
+        esac
+    done
+}
+
+database_manager() {
+    local choice
+    while true; do
+        choice=$(wt --menu "Database Manager:" 10 "$W" 1 mysql "MySQL / MariaDB") || return 0
+        app_def mysql
+        app_installed || { msg "MySQL / MariaDB isn't installed. Install it from Applications first."; continue; }
+        mysql_login || continue
+        db_list mysql
+        db_users mysql
     done
 }
 
@@ -1756,7 +1962,7 @@ main() {
     while true; do
         # The menu scrolls on a short terminal, so the box and its buttons stay on screen.
         rows=$(tput lines 2>/dev/null || echo 25)
-        ((rows = rows > 25 ? 14 : rows - 11, rows < 4)) && rows=4
+        ((rows = rows > 26 ? 15 : rows - 11, rows < 4)) && rows=4
         # HDR rows are section headers; picking one does nothing.
         choice=$(wt --menu "$(server_summary)" 0 "$W" "$rows" \
             HDR "== Sites ==" \
@@ -1766,25 +1972,27 @@ main() {
             4 "SSL certificates" \
             HDR "== Server ==" \
             5 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
-            6 "Swap memory (add, remove)" \
+            6 "Database Manager (MySQL users, remote access)" \
+            7 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
-            7 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
-            8 "Migrate folder to/from another server (rsync/scp)" \
-            9 "SSH key for GitHub/Bitbucket" \
-            10 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            11 "Exit") || exit 0
+            8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
+            9 "Migrate folder to/from another server (rsync/scp)" \
+            10 "SSH key for GitHub/Bitbucket" \
+            11 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            12 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
             5) applications ;;
-            6) swap_menu ;;
-            7) plugins ;;
-            8) migrate ;;
-            9) ssh_key ;;
-            10) crontab_manager ;;
-            11) exit 0 ;;
+            6) database_manager ;;
+            7) swap_menu ;;
+            8) plugins ;;
+            9) migrate ;;
+            10) ssh_key ;;
+            11) crontab_manager ;;
+            12) exit 0 ;;
         esac
     done
 }
