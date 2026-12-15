@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.29.2"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.29.3"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -757,7 +757,7 @@ php_ext_add() {
     h=$(tput lines 2>/dev/null || echo 24)
     ((h = h > 26 ? 22 : h - 4, h < 12)) && h=12
     picked=$(wt --checklist "Missing extensions. Space checks, Enter installs.
-Tab moves to Ok/Cancel, Esc goes back." "$h" "$W" "$((h - 9))" "${items[@]}") || return 0
+To go back, press Enter with nothing checked." "$h" "$W" "$((h - 9))" "${items[@]}") || return 0
     picked=${picked//\"/}
     [[ -n $picked ]] || return 0
     for e in $picked; do
