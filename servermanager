@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.29.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.29.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -744,7 +744,7 @@ $(php_ext_report "$(php -m 2>/dev/null)")" "$(tput lines 2>/dev/null | awk '{ pr
 
 # Checklist of the listed extensions that are missing; installs the checked ones.
 php_ext_add() {
-    local e items=() picked failed="" loaded
+    local e items=() picked failed="" loaded h
     loaded=$(php -m 2>/dev/null)
     for e in $PHP_EXT_REQUIRED $PHP_EXT_COMMON; do
         grep -qixE "(Zend )?$e" <<<"$loaded" && continue
@@ -752,7 +752,11 @@ php_ext_add() {
         else items+=("$e" "Commonly used with Laravel" OFF); fi
     done
     ((${#items[@]})) || return 0
-    picked=$(wt --checklist "Missing extensions. Space checks, Enter installs the checked ones:" 22 "$W" 14 "${items[@]}") || return 0
+    # Shrink to the terminal, or the Ok/Cancel buttons fall off a short screen.
+    h=$(tput lines 2>/dev/null || echo 24)
+    ((h = h > 26 ? 22 : h - 4, h < 12)) && h=12
+    picked=$(wt --checklist "Missing extensions. Space checks, Enter installs.
+Tab moves to Ok/Cancel, Esc goes back." "$h" "$W" "$((h - 9))" "${items[@]}") || return 0
     picked=${picked//\"/}
     [[ -n $picked ]] || return 0
     for e in $picked; do
