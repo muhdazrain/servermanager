@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.32.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.32.1"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -552,7 +552,7 @@ browsershot_todo() {
     [[ -n $node_major ]] || echo "install Node.js 22 (NodeSource)"
     [[ -z $node_major || $node_major -ge 20 ]] || echo "upgrade Node.js $node_major -> 22 (NodeSource; puppeteer needs 20+). Affects everything on this server that uses node."
     [[ -d "$(npm root -g 2>/dev/null || echo /none)/puppeteer" ]] || echo "npm install -g puppeteer"
-    [[ -d $web_cache/chrome ]] || echo "Chrome for puppeteer in $web_cache"
+    [[ -n $(chrome_path "$web_cache") ]] || echo "Chrome for puppeteer in $web_cache"
     return 0
 }
 
@@ -592,8 +592,10 @@ browsershot() {
     fi
     # Run this npm's own puppeteer: an older one in another prefix may come first in PATH.
     pptr="$(npm prefix -g)/bin/puppeteer"
-    if [[ ! -d $web_cache/chrome ]]; then
+    if [[ -z $(chrome_path "$web_cache") ]]; then
         step "Install Chrome for puppeteer"
+        # A download that stopped halfway leaves folders without the binary, which puppeteer won't overwrite.
+        rm -rf "$web_cache/chrome"
         if [[ $OS == debian ]]; then
             PUPPETEER_CACHE_DIR=$web_cache "$pptr" browsers install chrome --install-deps
         else
