@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.29.3"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.30.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1596,7 +1596,7 @@ crontab_manager() {
             if cron_has_schedule "$folder"; then st="[installed]    "; else st="[not installed]"; fi
             items+=("$folder" "$st $name")
         done < <(laravel_apps)
-        items+=(manual "Add a custom cron job" view "View the $WEB_USER crontab")
+        items+=(manual "Add a custom cron job" view "View the $WEB_USER crontab" edit "Open the $WEB_USER crontab in an editor")
         choice=$(wt --menu "Crontab Manager (jobs run as $WEB_USER).\nLaravel apps: pick one to install or remove its scheduler." 22 "$W" 12 "${items[@]}") || return 0
         case $choice in
             manual)
@@ -1616,6 +1616,12 @@ crontab_manager() {
                 [[ -s $tmp ]] || echo "(empty)" >"$tmp"
                 whiptail --title "$TITLE" --scrolltext --textbox "$tmp" 22 "$W" || true
                 rm -f "$tmp" ;;
+            edit)
+                if VISUAL="${VISUAL:-${EDITOR:-nano}}" crontab -u "$WEB_USER" -e; then
+                    systemctl enable --now "$svc" >/dev/null 2>&1 || true
+                else
+                    msg "The crontab wasn't saved. See the terminal output."
+                fi ;;
             *)
                 if cron_has_schedule "$choice"; then
                     wt --defaultno --yesno "Remove the Laravel scheduler cron for\n$choice ?" 10 "$W" || continue
