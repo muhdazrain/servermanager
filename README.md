@@ -22,7 +22,7 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
-The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, database manager, swap) and **Tools** (plugins, migrate, SSH key, crontab). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
+The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, database manager, swap) and **Tools** (plugins, migrate, SSH key, crontab, cloud storage, backups). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site**, then:
@@ -58,6 +58,28 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Serv
 9. **Migrate folder**: send a folder from this server to another, or fetch one from another server. Enter `user@host`, SSH port, source and destination folders; the source folder's contents go into the destination. It uses rsync over SSH (one progress line for the whole transfer: percent, speed, time left; re-running resumes) and offers scp if rsync fails, for example when the other server has no rsync. Files with the same name are overwritten, nothing is deleted. Password prompts appear in the terminal.
 10. **Crontab Manager**: lists the enabled Laravel sites with `[installed]` or `[not installed]` for the scheduler cron. Pick one to install (`* * * * * cd '<folder>' && php artisan schedule:run >> /dev/null 2>&1`) or remove it; both ask first. **Add a custom cron job** takes a full cron line (5 time fields or `@daily` etc., then the command). **View** shows the crontab, and **Open ... in an editor** edits it with `crontab -e` (nano unless `VISUAL` or `EDITOR` is set; in nano, Ctrl+O then Enter saves and Ctrl+X exits). Everything goes in the web user's crontab (www-data / apache), and cron is enabled on boot.
 11. **Swap memory**: shows RAM and swap use. **Add** creates `/swapfile` (1-32 GB), turns it on and adds it to `/etc/fstab`; **Remove** turns it off and deletes it. Both ask first, and the original fstab is kept as `/etc/fstab.servermanager.bak`. Other swap is never touched.
+
+**Cloud storage** (Dropbox only for now):
+
+- **Connect**: on your own computer run `rclone authorize "dropbox"`, log in, and paste the printed `{...}` token into the server. rclone (official build, checksum verified) is installed on the server if needed.
+- The access token lasts about 4 hours; rclone renews it with the refresh token and saves it in `/root/.servermanager-rclone.conf` (root only). The refresh token stops working only if the app is disconnected or revoked in Dropbox: then use **Reconnect with a new token**.
+- **Disconnect** removes the token and turns scheduled backups off.
+
+**Backups** (needs a working connection):
+
+- **What to back up**: all MySQL/MariaDB and PostgreSQL databases (on by default), plus files or folders you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
+- **Frequency** (server time) turns backups on: daily at 00:00 or at 00:00 and 12:00 (kept 14 days), Sundays (kept 8 weeks), or the 1st of the month (kept 12 months). The schedule is `/etc/cron.d/servermanager-backup`, running `servermanager --backup` as root.
+- Uploads go to `servermanager/<hostname>/<date_time>/` in Dropbox. Old copies are removed only after a run with no failures. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup.log`).
+- Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.
+
+Restore (download the folder first). These overwrite the data they restore:
+
+```bash
+gunzip -c mysql_shop.sql.gz | sudo mysql
+gunzip -c postgres_globals.sql.gz | sudo -u postgres psql
+sudo -u postgres createdb app && gunzip -c postgres_app.sql.gz | sudo -u postgres psql -d app
+sudo tar -xzf files_1_var_www_html_shop_.env.tar.gz -C /
+```
 
 AlmaLinux/RHEL differences:
 - Vhosts live in `/etc/httpd/conf.d/`. A disabled site is renamed to `<site>.conf.disabled`.

@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.35.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.36.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -151,6 +151,19 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     pg_hba_delete "$f" 203.0.113.5
     [[ $(cat "$f") == $'local all postgres peer\nhost all all 10.1.1.1/32 md5' ]] || { echo "FAIL: pg_hba_delete"; cat "$f"; exit 1; }
     rm -f "$f"
+    f=$(mktemp)
+    BACKUP_CONF=$f
+    bk_databases || { echo "FAIL: databases default on"; exit 1; }
+    bk_set databases 0; bk_set frequency daily1; bk_set frequency weekly
+    bk_add_path '/a b/c'; bk_add_path '/a b/c'; bk_add_path /d
+    [[ $(bk_get frequency) == weekly && $(bk_get path) == $'/a b/c\n/d' ]] && ! bk_databases || { echo "FAIL: bk settings"; cat "$f"; exit 1; }
+    bk_del_path '/a b/c'
+    [[ $(bk_get path) == /d && $(bk_get databases) == 0 ]] || { echo "FAIL: bk_del_path"; cat "$f"; exit 1; }
+    rm -f "$f"
+    [[ $(bk_expired 2026-01-15_0000 <<<$'2026-01-14_1200/\n2026-01-15_0000/\n2026-02-01_0000/\nphotos/\n2020-01-01/') == 2026-01-14_1200 ]] || { echo "FAIL: bk_expired"; exit 1; }
+    [[ $(bk_schedule daily2) == "0 0,12 * * *" && $(bk_keep_days monthly) == 365 ]] && ! bk_schedule x || { echo "FAIL: bk_schedule"; exit 1; }
+    f=$(rclone_token $'--->\n{"access_token":"a","refresh_token":"r","expiry":"x"}\n<---End') || f=none
+    [[ $f == '{"access_token":"a","refresh_token":"r","expiry":"x"}' ]] && ! rclone_token '{"access_token":"a"}' >/dev/null || { echo "FAIL: rclone_token"; echo "$f"; exit 1; }
     # Database Manager never deletes users or databases. The pattern is split so this line doesn't match itself.
     if grep -qiE "dr""op +(user|database|schema|role)|dele""te +from|trun""cate" "$0"; then echo "FAIL: the script has SQL that deletes users or databases"; exit 1; fi
     echo "selftest OK"
@@ -1566,6 +1579,354 @@ database_manager() {
     done
 }
 
+# --- Cloud storage (rclone). Only Dropbox so far. ---
+# The file holds the OAuth token; rclone writes the renewed access token back into it.
+RCLONE_CONF=/root/.servermanager-rclone.conf
+
+rc() { rclone --config "$RCLONE_CONF" --contimeout 20s --retries 2 --low-level-retries 3 "$@"; }
+
+# Connected means Dropbox answers with the saved token, not only that one is saved.
+cloud_connected() {
+    command -v rclone >/dev/null && grep -qx '\[dropbox\]' "$RCLONE_CONF" 2>/dev/null && rc lsf dropbox: --max-depth 1 >/dev/null 2>&1
+}
+
+# The token printed by "rclone authorize", on one line. Fails without a refresh token,
+# since an access token alone stops working after about 4 hours.
+rclone_token() {
+    local t
+    t=$(printf '%s' "$1" | tr -d '\r\n')
+    t="{${t#*\{}"
+    t="${t%\}*}}"
+    [[ $t == *'"access_token":"'?* && $t == *'"refresh_token":"'?* ]] || return 1
+    printf '%s' "$t"
+}
+
+# The official build, checksum verified: distro packages can be too old to renew Dropbox tokens.
+rclone_install() {
+    local have ver arch zip tmp
+    have=$(rclone version 2>/dev/null | awk 'NR == 1 { sub(/^v/, "", $2); print $2 }' || true)
+    [[ -z $have ]] || is_newer "$have" 1.60.0 || return 0
+    case $(uname -m) in x86_64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) echo "No rclone build for $(uname -m)"; return 1 ;; esac
+    command -v unzip >/dev/null || pkg_install unzip || return 1
+    step "Install rclone"
+    ver=$(curl -fsSL https://downloads.rclone.org/version.txt | awk '{ print $2 }') || return 1
+    zip="rclone-$ver-linux-$arch.zip"
+    tmp=$(mktemp -d)
+    if curl -fsSL -o "$tmp/$zip" "https://downloads.rclone.org/$ver/$zip" \
+        && curl -fsSL "https://downloads.rclone.org/$ver/SHA256SUMS" | grep " $zip\$" >"$tmp/sum" \
+        && (cd "$tmp" && sha256sum -c sum && unzip -q "$zip") \
+        && install -m 755 "$tmp/${zip%.zip}/rclone" /usr/local/bin/rclone; then
+        rm -rf "$tmp"
+        hash -r
+        return 0
+    fi
+    rm -rf "$tmp"
+    return 1
+}
+
+dropbox_connect() {
+    local raw token tmp out
+    rclone_install || { msg "rclone couldn't be installed. See the terminal output."; return 0; }
+    msg "On your own computer (with a browser), install rclone and run:\n\nrclone authorize \"dropbox\"\n\nLog in to Dropbox, then copy the whole {...} line it prints and paste it on the next screen."
+    raw=$(wt --inputbox "Paste the Dropbox token:" 9 "$W") || return 0
+    token=$(rclone_token "$raw") || { msg "That isn't a complete token: it needs the whole {...} text, including \"refresh_token\"."; return 0; }
+    # Tried in a separate file first, so a bad token doesn't replace a working one.
+    # shortcut: the file is rewritten with Dropbox only; merge sections when a second provider is added.
+    tmp=$(mktemp) # mode 600
+    printf '[dropbox]\ntype = dropbox\ntoken = %s\n' "$token" >"$tmp"
+    step "Check the Dropbox connection"
+    if out=$(RCLONE_CONF=$tmp; rc lsf dropbox: --max-depth 1 2>&1); then
+        mv "$tmp" "$RCLONE_CONF"
+        msg "Dropbox is connected."
+    else
+        rm -f "$tmp"
+        msg "Dropbox refused the token. Nothing was changed.\n\n$(tail -n 3 <<<"$out")"
+    fi
+}
+
+cloud_storage() {
+    local choice state out
+    while true; do
+        state="not connected"
+        ! grep -qx '\[dropbox\]' "$RCLONE_CONF" 2>/dev/null || state="token saved"
+        choice=$(wt --menu "Cloud storage:" 10 "$W" 1 dropbox "Dropbox ($state)") || return 0
+        [[ $state != "not connected" ]] || { dropbox_connect; continue; }
+        choice=$(wt --menu "Dropbox:" 13 "$W" 3 \
+            check "Check the connection (and free space)" \
+            connect "Reconnect with a new token" \
+            disconnect "Disconnect") || continue
+        case $choice in
+            check)
+                step "Check the Dropbox connection"
+                if cloud_connected; then
+                    msg "Dropbox is connected.\n\n$(rc about dropbox: 2>/dev/null || true)"
+                else
+                    out=$(rc lsf dropbox: --max-depth 1 2>&1 || true)
+                    msg "The Dropbox connection doesn't work. Reconnect with a new token.\n\n$(tail -n 3 <<<"$out")"
+                fi ;;
+            connect) dropbox_connect ;;
+            disconnect)
+                wt --defaultno --yesno "Disconnect Dropbox?\n\n- the saved token is removed from this server\n- scheduled backups are turned off\n\nFiles already on Dropbox stay. To revoke access too, remove rclone under Dropbox > Settings > Connected apps." 14 "$W" || continue
+                rm -f "$RCLONE_CONF" "$BACKUP_CRON"
+                msg "Dropbox is disconnected and scheduled backups are off." ;;
+        esac
+    done
+}
+
+# --- Backups: databases and chosen files to cloud storage ---
+BACKUP_CONF=/root/.servermanager-backup.conf
+BACKUP_CRON=/etc/cron.d/servermanager-backup
+BACKUP_LOG=/var/log/servermanager-backup.log
+BACKUP_LOCK=/run/servermanager-backup.lock
+
+# Settings are "key=value" lines, read as text and never run. "path" repeats.
+bk_get() { [[ ! -f $BACKUP_CONF ]] || K=$1 awk 'index($0, ENVIRON["K"] "=") == 1 { print substr($0, length(ENVIRON["K"]) + 2) }' "$BACKUP_CONF"; }
+
+# bk_write <awk condition on lines to drop> <value for V> [line to add]
+bk_write() {
+    local tmp
+    tmp=$(mktemp) # mode 600
+    [[ ! -f $BACKUP_CONF ]] || V=$2 awk "!($1)" "$BACKUP_CONF" >"$tmp"
+    [[ -z ${3:-} ]] || printf '%s\n' "$3" >>"$tmp"
+    mv "$tmp" "$BACKUP_CONF"
+}
+bk_set() { bk_write 'index($0, ENVIRON["V"]) == 1' "$1=" "$1=$2"; }
+bk_add_path() { bk_write '$0 == ENVIRON["V"]' "path=$1" "path=$1"; }
+bk_del_path() { bk_write '$0 == ENVIRON["V"]' "path=$1"; }
+bk_databases() { [[ $(bk_get databases) != 0 ]]; }
+
+bk_schedule() {
+    case $1 in
+        daily1) echo "0 0 * * *" ;;
+        daily2) echo "0 0,12 * * *" ;;
+        weekly) echo "0 0 * * 0" ;;
+        monthly) echo "0 0 1 * *" ;;
+        *) return 1 ;;
+    esac
+}
+bk_keep_days() { case $1 in weekly) echo 56 ;; monthly) echo 365 ;; *) echo 14 ;; esac; }
+bk_label() {
+    case $1 in
+        daily1) echo "daily at 00:00, kept 14 days" ;;
+        daily2) echo "daily at 00:00 and 12:00, kept 14 days" ;;
+        weekly) echo "Sundays at 00:00, kept 8 weeks" ;;
+        monthly) echo "1st of the month at 00:00, kept 12 months" ;;
+        *) echo "off" ;;
+    esac
+}
+
+# The frequency that is scheduled right now, empty when backups are off.
+bk_frequency() { [[ ! -f $BACKUP_CRON ]] || bk_get frequency; }
+
+# Of the backup folder names on stdin, print those older than the cutoff. Other names are never printed.
+bk_expired() {
+    local name
+    while IFS= read -r name; do
+        name=${name%/}
+        [[ $name =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}$ && $name < $1 ]] && echo "$name"
+    done
+    return 0
+}
+
+bk_cutoff() { date -d "-$1 days" +%F_%H%M; }
+
+bk_mysql_dump() {
+    HOME=/nonexistent "$(command -v mariadb-dump || command -v mysqldump)" --defaults-extra-file="$MYSQL_CNF" \
+        --single-transaction --routines --triggers --events --databases "$1"
+}
+
+pg_as() { (cd / && runuser -u postgres -- "$@"); }
+
+# Dump every database into folder $1. Returns 1 if any of them failed; the others are still dumped.
+bk_databases_to() {
+    local dir=$1 list db ok=0
+    app_def mysql
+    if app_installed; then
+        if list=$(db_databases mysql); then
+            while IFS= read -r db; do
+                [[ -n $db ]] || continue
+                echo "MySQL: $db"
+                bk_mysql_dump "$db" | gzip >"$dir/mysql_$db.sql.gz" || { echo "FAILED: MySQL $db"; rm -f "$dir/mysql_$db.sql.gz"; ok=1; }
+            done <<<"$list"
+        else
+            echo "FAILED: can't log in to MySQL (set the login in Database Manager)"
+            ok=1
+        fi
+    fi
+    app_def postgres
+    if app_installed && id postgres >/dev/null 2>&1; then
+        if list=$(db_sql postgres <<<"SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1"); then
+            while IFS= read -r db; do
+                [[ -n $db ]] || continue
+                echo "PostgreSQL: $db"
+                pg_as pg_dump -d "$db" | gzip >"$dir/postgres_${db//\//_}.sql.gz" || { echo "FAILED: PostgreSQL $db"; rm -f "$dir/postgres_${db//\//_}.sql.gz"; ok=1; }
+            done <<<"$list"
+            pg_as pg_dumpall --globals-only | gzip >"$dir/postgres_globals.sql.gz" || { echo "FAILED: PostgreSQL users"; rm -f "$dir/postgres_globals.sql.gz"; ok=1; }
+        else
+            echo "FAILED: can't connect to PostgreSQL"
+            ok=1
+        fi
+    fi
+    return "$ok"
+}
+
+# One archive per chosen path. tar's status 1 only means a file changed while it was read.
+bk_files_to() {
+    local dir=$1 path file n=0 ok=0 status
+    while IFS= read -r path; do
+        [[ -n $path ]] || continue
+        n=$((n + 1))
+        [[ -e $path ]] || { echo "FAILED: $path does not exist"; ok=1; continue; }
+        echo "Files: $path"
+        file=${path#/}
+        file="$dir/files_${n}_${file//\//_}.tar.gz"
+        status=0
+        tar -czf "$file" --exclude=vendor --exclude=node_modules -C / "${path#/}" || status=$?
+        ((status < 2)) || { echo "FAILED: $path"; rm -f "$file"; ok=1; }
+    done < <(bk_get path)
+    return "$ok"
+}
+
+# One backup run, in a subshell so the lock and the work folder are released when it ends.
+backup_run() (
+    set +e
+    echo "== $(date '+%F %T %Z') backup"
+    fail() { echo "RESULT: FAILED on $(date '+%F %T'): $1"; exit 1; }
+    exec 9>"$BACKUP_LOCK"
+    flock -n 9 || fail "another backup is still running"
+    cloud_connected || fail "Dropbox isn't connected, reconnect it in Cloud storage"
+    tmp=$(mktemp -d /var/tmp/servermanager-backup.XXXXXX) || fail "no work folder"
+    trap 'rm -rf "$tmp"' EXIT
+    ok=1
+    if bk_databases; then bk_databases_to "$tmp" || ok=0; fi
+    bk_files_to "$tmp" || ok=0
+    [[ -n $(ls -A "$tmp") ]] || fail "nothing was backed up"
+    base="dropbox:servermanager/$(hostname)"
+    name=$(date +%F_%H%M)
+    echo "Upload to $base/$name"
+    rc copy "$tmp" "$base/$name" || fail "upload failed"
+    # Old copies go only after a complete run, so failures can't use up the good backups.
+    ((ok)) || fail "some items failed (the rest was uploaded)"
+    freq=$(bk_get frequency)
+    cutoff=$(bk_cutoff "$(bk_keep_days "$freq")") || fail "can't work out which backups are old"
+    for old in $(rc lsf --dirs-only "$base" | bk_expired "$cutoff"); do
+        echo "Remove old backup $old"
+        rc purge "$base/$old" || echo "Couldn't remove $old"
+    done
+    echo "RESULT: OK on $(date '+%F %T'), $base/$name"
+)
+
+backup_now() {
+    step "Back up now"
+    if backup_run 2>&1 | tee -a "$BACKUP_LOG"; then msg "Backup uploaded to Dropbox."; else msg "$(grep '^RESULT:' "$BACKUP_LOG" | tail -n 1)\n\nSee the terminal output or $BACKUP_LOG."; fi
+}
+
+# MySQL needs the saved admin login to be dumped.
+bk_need_login() {
+    app_def mysql
+    ! bk_databases || ! app_installed || mysql_login
+}
+
+backup_frequency() {
+    local freq line
+    freq=$(wt --menu "How often?" 12 "$W" 3 daily "Every day" weekly "Every Sunday at 00:00" monthly "On the 1st of the month at 00:00") || return 0
+    if [[ $freq == daily ]]; then
+        freq=$(wt --menu "How many times a day?" 11 "$W" 2 daily1 "Once, at 00:00" daily2 "Twice, at 00:00 and 12:00") || return 0
+    fi
+    bk_databases || [[ -n $(bk_get path) ]] || { msg "Nothing to back up: turn databases on or add a file or folder first."; return 0; }
+    bk_need_login || return 0
+    [[ -x $INSTALLED ]] || { msg "$INSTALLED is missing: install servermanager with its install command first."; return 0; }
+    if ! command -v crontab >/dev/null; then
+        pkg_install "$([[ $OS == debian ]] && echo cron || echo cronie)" || { msg "cron couldn't be installed."; return 0; }
+    fi
+    systemctl enable --now "$([[ $OS == debian ]] && echo cron || echo crond)" || true
+    bk_set frequency "$freq"
+    line="$(bk_schedule "$freq") root $INSTALLED --backup >>$BACKUP_LOG 2>&1"
+    printf '# Written by servermanager (Backups).\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n%s\n' "$line" >"$BACKUP_CRON"
+    chmod 644 "$BACKUP_CRON"
+    msg "Backups are on: $(bk_label "$freq") (server time, $(date +%Z)).\n\nUse \"Back up now\" to check it works."
+}
+
+backup_what() {
+    local choice items path folder pick p
+    while true; do
+        items=(databases "All databases: $(bk_databases && echo on || echo off)" add "Add a file or folder")
+        while IFS= read -r path; do [[ -z $path ]] || items+=("$path" "(remove)"); done < <(bk_get path)
+        choice=$(wt --menu "What to back up. Pick a path to remove it from the list." 18 "$W" 10 "${items[@]}") || return 0
+        case $choice in
+            databases)
+                if bk_databases; then
+                    bk_set databases 0
+                else
+                    bk_set databases 1
+                    bk_need_login || bk_set databases 0
+                fi ;;
+            add)
+                pick=(other "Type a path")
+                while read -r folder _; do
+                    for p in "$folder/.env" "$folder/storage/app"; do
+                        [[ ! -e $p ]] || pick+=("$p" "")
+                    done
+                done < <(laravel_apps)
+                path=$(wt --menu "Add:" 18 "$W" 10 "${pick[@]}") || continue
+                if [[ $path == other ]]; then
+                    path=$(wt --inputbox "Full path of the file or folder:" 9 "$W" /var/www/html/) || continue
+                    path=${path%/}
+                fi
+                [[ $path == /?* && -e $path ]] || { msg "Give the full path of a file or folder that exists (not / itself)."; continue; }
+                bk_add_path "$path" ;;
+            *)
+                ! wt --yesno "Stop backing up $choice?\n\nNothing on the server is touched." 10 "$W" || bk_del_path "$choice" ;;
+        esac
+    done
+}
+
+backup_status() {
+    local tmp freq
+    tmp=$(mktemp)
+    freq=$(bk_frequency)
+    {
+        echo "Schedule: $(bk_label "$freq") (server time zone: $(date +%Z))"
+        echo "Last:     $(grep '^RESULT:' "$BACKUP_LOG" 2>/dev/null | tail -n 1 | sed 's/^RESULT: //' || true)"
+        echo
+        echo "On Dropbox (servermanager/$(hostname)):"
+        rc lsf --dirs-only "dropbox:servermanager/$(hostname)" 2>&1 | sed 's/^/  /' || true
+        echo
+        echo "End of $BACKUP_LOG:"
+        tail -n 15 "$BACKUP_LOG" 2>/dev/null || true
+    } >"$tmp"
+    whiptail --title "$TITLE (Tab then Enter to close)" --scrolltext --textbox "$tmp" 20 "$W" || true
+    rm -f "$tmp"
+}
+
+backups() {
+    local choice freq
+    while ! cloud_connected; do
+        wt --yesno "Connect a cloud storage first.\n\nBackups need a connection that works. Open Cloud storage now?" 11 "$W" || return 0
+        cloud_storage
+    done
+    while true; do
+        freq=$(bk_frequency)
+        choice=$(wt --menu "Backups to Dropbox: $(bk_label "$freq")" 16 "$W" 5 \
+            what "What to back up" \
+            frequency "Frequency (turns backups on)" \
+            now "Back up now" \
+            status "Status and log" \
+            off "Turn off scheduled backups") || return 0
+        case $choice in
+            what) backup_what ;;
+            frequency) backup_frequency ;;
+            now) bk_need_login && backup_now || true ;;
+            status) backup_status ;;
+            off)
+                if wt --yesno "Turn off scheduled backups? Files on Dropbox stay." 8 "$W"; then
+                    rm -f "$BACKUP_CRON"
+                    msg "Scheduled backups are off."
+                fi ;;
+        esac
+    done
+}
+
 # PHP extension with no server of its own (gd, imagick).
 php_ext_plugin() {
     local name=$1 ext=$2
@@ -2164,6 +2525,11 @@ server_summary() {
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+    # The scheduled run (cron): no dialogs and no self-update.
+    if [[ ${1:-} == --backup ]]; then
+        backup_run || exit 1
+        exit 0
+    fi
     if [[ -n ${SM_UPDATED_FROM:-} ]]; then
         msg "servermanager updated: v$SM_UPDATED_FROM -> v$VERSION"
         unset SM_UPDATED_FROM
@@ -2174,7 +2540,7 @@ main() {
     while true; do
         # The menu scrolls on a short terminal, so the box and its buttons stay on screen.
         rows=$(tput lines 2>/dev/null || echo 25)
-        ((rows = rows > 26 ? 15 : rows - 11, rows < 4)) && rows=4
+        ((rows = rows > 28 ? 17 : rows - 11, rows < 4)) && rows=4
         # HDR rows are section headers; picking one does nothing.
         choice=$(wt --menu "$(server_summary)" 0 "$W" "$rows" \
             HDR "== Sites ==" \
@@ -2191,7 +2557,9 @@ main() {
             9 "Migrate folder to/from another server (rsync/scp)" \
             10 "SSH key for GitHub/Bitbucket" \
             11 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            12 "Exit") || exit 0
+            12 "Cloud storage (Dropbox)" \
+            13 "Backups (databases and files to cloud storage)" \
+            14 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -2204,7 +2572,9 @@ main() {
             9) migrate ;;
             10) ssh_key ;;
             11) crontab_manager ;;
-            12) exit 0 ;;
+            12) cloud_storage ;;
+            13) backups ;;
+            14) exit 0 ;;
         esac
     done
 }
