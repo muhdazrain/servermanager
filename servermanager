@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.34.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.35.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -138,8 +138,19 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(mysql_cnf root 'a\b"#c') == $'[client]\nuser="root"\npassword="a\\\\b\\"#c"' ]] || { echo "FAIL: mysql_cnf"; mysql_cnf root 'a\b"#c'; exit 1; }
     for d in 203.0.113.5 10.0.0.0/8 1.2.3.4/32; do valid_ip "$d" || { echo "FAIL: ip $d should be valid"; exit 1; }; done
     for d in 0.0.0.0 0.0.0.0/0 1.2.3.4/0 256.1.1.1 1.2.3 'a.b.c.d' '1.2.3.4;id'; do ! valid_ip "$d" || { echo "FAIL: ip $d should be invalid"; exit 1; }; done
-    f=$(ufw_allowed <<<$'ufw allow 22/tcp\nufw allow 3306/tcp\nufw allow from 203.0.113.5 to any port 3306 proto tcp\nufw allow from 1.1.1.1 to any port 22 proto tcp')
+    f=$(ufw_allowed 3306 <<<$'ufw allow 22/tcp\nufw allow 3306/tcp\nufw allow from 203.0.113.5 to any port 3306 proto tcp\nufw allow from 1.1.1.1 to any port 22 proto tcp')
     [[ $f == $'any\n203.0.113.5' ]] || { echo "FAIL: ufw_allowed"; echo "$f"; exit 1; }
+    f=$(mktemp)
+    printf 'local all postgres peer\nhost all all 10.1.1.1/32 md5' >"$f"
+    pg_hba_add "$f" 203.0.113.5 scram-sha-256
+    pg_hba_add "$f" 203.0.113.5 scram-sha-256
+    pg_hba_add "$f" any md5
+    [[ $(pg_hba_list "$f") == $'203.0.113.5\nany' && $(grep -c servermanager "$f") == 2 ]] || { echo "FAIL: pg_hba_add"; cat "$f"; exit 1; }
+    pg_hba_delete "$f" any
+    pg_hba_delete "$f" 10.1.1.1
+    pg_hba_delete "$f" 203.0.113.5
+    [[ $(cat "$f") == $'local all postgres peer\nhost all all 10.1.1.1/32 md5' ]] || { echo "FAIL: pg_hba_delete"; cat "$f"; exit 1; }
+    rm -f "$f"
     # Database Manager never deletes users or databases. The pattern is split so this line doesn't match itself.
     if grep -qiE "dr""op +(user|database|schema|role)|dele""te +from|trun""cate" "$0"; then echo "FAIL: the script has SQL that deletes users or databases"; exit 1; fi
     echo "selftest OK"
@@ -1015,7 +1026,6 @@ app_page() {
         case $key in
             php) items+=(settings "PHP settings (upload, memory, timeout)" version "Switch PHP version" extensions "Extensions: list and install") ;;
             python) items+=(version "Switch Python version (3.6 - 3.15)") ;;
-            postgres) items+=(users "Manage users and databases") ;;
         esac
         choice=$(wt --menu "$NAME $(app_version)${svc:+, $svc: ${state:-unknown}}" 16 "$W" 6 "${items[@]}") || return 0
         case $choice in
@@ -1028,7 +1038,6 @@ app_page() {
             settings) php_settings ;;
             version) if [[ $key == python ]]; then python_version; else php_version; fi ;;
             extensions) php_extensions ;;
-            users) db_users "$key" ;;
         esac
     done
 }
@@ -1277,7 +1286,8 @@ db_users() {
     local eng=$1 choice items
     while true; do
         items=(list "List users and databases" add "Add a user (and a database)" password "Change a user's password")
-        [[ $eng != mysql ]] || items+=(remote "Remote access (bind address, IP whitelist)" login "Change the saved MySQL login")
+        items+=(remote "Remote access (listen address, IP whitelist)")
+        [[ $eng != mysql ]] || items+=(login "Change the saved MySQL login")
         choice=$(wt --menu "$eng: users and databases" 15 "$W" 5 "${items[@]}") || return 0
         case $choice in
             list) db_list "$eng" ;;
@@ -1290,7 +1300,7 @@ db_users() {
                 else
                     db_run postgres "ALTER ROLE $(db_acct postgres "$ROW") PASSWORD $(sql_str postgres "$PASS");" "Password changed for $ROW."
                 fi ;;
-            remote) mysql_remote ;;
+            remote) db_remote "$eng" ;;
             login)
                 if wt --yesno "Forget the saved MySQL login and enter another one?" 8 "$W"; then
                     rm -f "$MYSQL_CNF"
@@ -1300,7 +1310,7 @@ db_users() {
     done
 }
 
-# --- MySQL remote access: bind-address plus firewall rules for port 3306 ---
+# --- Remote access: listen address plus firewall rules (PostgreSQL: pg_hba.conf too) ---
 
 # IPv4 address or CIDR range. /0 is refused: that's "open to any IP", which has its own entry.
 valid_ip() {
@@ -1316,38 +1326,39 @@ firewall_kind() {
     fi
 }
 
-fw_rich() { printf 'rule family="ipv4" source address="%s" port port="3306" protocol="tcp" accept' "$1"; }
+# fw_rich <port> <ip or range>
+fw_rich() { printf 'rule family="ipv4" source address="%s" port port="%s" protocol="tcp" accept' "$2" "$1"; }
 
-# fw_rule add|delete <ip, range or "any">
+# fw_rule <port> add|delete <ip, range or "any">
 fw_rule() {
     if [[ $(firewall_kind) == ufw ]]; then
-        local rule=(allow 3306/tcp)
-        [[ $2 == any ]] || rule=(allow from "$2" to any port 3306 proto tcp)
-        if [[ $1 == add ]]; then ufw "${rule[@]}"; else ufw delete "${rule[@]}"; fi
+        local rule=(allow "$1/tcp")
+        [[ $3 == any ]] || rule=(allow from "$3" to any port "$1" proto tcp)
+        if [[ $2 == add ]]; then ufw "${rule[@]}"; else ufw delete "${rule[@]}"; fi
     else
         local verb=add
-        [[ $1 == add ]] || verb=remove
-        if [[ $2 == any ]]; then firewall-cmd --permanent "--$verb-port=3306/tcp"
-        else firewall-cmd --permanent "--$verb-rich-rule=$(fw_rich "$2")"; fi
+        [[ $2 == add ]] || verb=remove
+        if [[ $3 == any ]]; then firewall-cmd --permanent "--$verb-port=$1/tcp"
+        else firewall-cmd --permanent "--$verb-rich-rule=$(fw_rich "$1" "$3")"; fi
         firewall-cmd --reload
     fi
 }
 
-# Who may reach port 3306, one per line: an IP or range, or "any".
+# Who may reach the port, one per line: an IP or range, or "any".
 fw_allowed() {
     case $(firewall_kind) in
-        ufw) ufw show added 2>/dev/null | ufw_allowed ;;
+        ufw) ufw show added 2>/dev/null | ufw_allowed "$1" ;;
         firewalld)
-            [[ " $(firewall-cmd --permanent --list-ports) " != *" 3306/tcp "* ]] || echo any
-            firewall-cmd --permanent --list-rich-rules | sed -n 's/.*source address="\([^"]*\)".*port="3306".*accept.*/\1/p' ;;
+            [[ " $(firewall-cmd --permanent --list-ports) " != *" $1/tcp "* ]] || echo any
+            firewall-cmd --permanent --list-rich-rules | sed -n "s/.*source address=\"\([^\"]*\)\".*port=\"$1\".*accept.*/\1/p" ;;
     esac
 }
 
 # Parse "ufw show added" for the rules fw_rule makes.
 ufw_allowed() {
-    awk '$1 == "ufw" && $2 == "allow" {
-        if ($3 == "3306/tcp" || $3 == "3306") print "any"
-        else if ($3 == "from" && $5 == "to" && $7 == "port" && $8 == "3306") print $4
+    awk -v port="$1" '$1 == "ufw" && $2 == "allow" {
+        if ($3 == port "/tcp" || $3 == port) print "any"
+        else if ($3 == "from" && $5 == "to" && $7 == "port" && $8 == port) print $4
     }'
 }
 
@@ -1383,65 +1394,175 @@ mysql_allow() {
     fw=$(firewall_kind)
     if [[ -n $fw ]]; then
         step "Firewall: allow $who to port 3306"
-        fw_rule add "$who" || { msg "The firewall rule couldn't be added. Nothing else was changed."; return 1; }
+        fw_rule 3306 add "$who" || { msg "The firewall rule couldn't be added. Nothing else was changed."; return 1; }
     fi
     if ! mysql_bind 0.0.0.0; then
-        [[ -z $fw ]] || fw_rule delete "$who" || true
+        [[ -z $fw ]] || fw_rule 3306 delete "$who" || true
         msg "MySQL didn't restart with the new bind-address, so it was put back. See the terminal output."
         return 1
     fi
 }
 
-mysql_remote() {
-    local choice fw bind allowed ip who items
+pg_get() { db_sql postgres <<<"SHOW $1"; }
+
+# pg_hba.conf lines written here end with "# servermanager"; only those are listed or removed.
+pg_hba_addr() {
+    if [[ $1 == any ]]; then echo 0.0.0.0/0; elif [[ $1 == */* ]]; then echo "$1"; else echo "$1/32"; fi
+}
+
+pg_hba_list() {
+    awk '$1 == "host" && $(NF - 1) == "#" && $NF == "servermanager" {
+        a = $4; sub(/\/32$/, "", a); print (a == "0.0.0.0/0" ? "any" : a)
+    }' "$1"
+}
+
+# pg_hba_add <file> <who> <auth method>
+pg_hba_add() {
+    ! grep -qx "$2" <<<"$(pg_hba_list "$1")" || return 0
+    [[ -z $(tail -c 1 "$1") ]] || echo >>"$1"
+    printf 'host all all %s %s # servermanager\n' "$(pg_hba_addr "$2")" "$3" >>"$1"
+}
+
+# Rewritten in place so the file keeps its owner and mode.
+pg_hba_delete() {
+    local tmp
+    tmp=$(mktemp)
+    A=$(pg_hba_addr "$2") awk '!($1 == "host" && $4 == ENVIRON["A"] && $(NF - 1) == "#" && $NF == "servermanager")' "$1" >"$tmp"
+    cat "$tmp" >"$1" && rm -f "$tmp"
+}
+
+# Restart this cluster and wait until it answers. Debian's "postgresql" unit succeeds even when a
+# cluster fails, so restart the cluster's own unit (cluster_name is "16/main" there, empty on RHEL).
+pg_restart() {
+    local unit=postgresql i
+    [[ $1 != */* ]] || unit="postgresql@${1/\//-}"
+    systemctl restart "$unit" || return 1
+    for i in {1..15}; do
+        ! db_sql postgres <<<"SELECT 1" >/dev/null 2>&1 || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Listen on $1. ALTER SYSTEM writes postgresql.auto.conf; if PostgreSQL won't come back, that file is restored.
+pg_listen() {
+    local auto old cluster
+    [[ $(pg_get listen_addresses) != "$1" ]] || return 0
+    auto="$(pg_get data_directory)/postgresql.auto.conf"
+    cluster=$(pg_get cluster_name)
+    old=$(cat "$auto")
+    step "Set listen_addresses = $1 and restart PostgreSQL"
+    db_sql postgres <<<"ALTER SYSTEM SET listen_addresses = $(sql_str postgres "$1")" || return 1
+    if pg_restart "$cluster"; then return 0; fi
+    printf '%s\n' "$old" >"$auto"
+    pg_restart "$cluster" || true
+    return 1
+}
+
+db_port() { if [[ $1 == mysql ]]; then echo 3306; else pg_get port; fi; }
+
+# db_allowed <engine> <port>: firewall rules, plus PostgreSQL's own host rules.
+db_allowed() {
+    { fw_allowed "$2"; [[ $1 == mysql ]] || pg_hba_list "$(pg_get hba_file)"; } | sort -u
+}
+
+# db_revoke <engine> <port> <who>
+db_revoke() {
+    local ok=0
+    [[ -z $(firewall_kind) ]] || fw_rule "$2" delete "$3" || ok=1
+    if [[ $1 == postgres ]]; then
+        pg_hba_delete "$(pg_get hba_file)" "$3" && db_sql postgres <<<"SELECT pg_reload_conf()" >/dev/null || ok=1
+    fi
+    return "$ok"
+}
+
+# Allow one IP or "any" on PostgreSQL: firewall rule, pg_hba.conf line, then listen on all addresses.
+pg_allow() {
+    local who=$1 port=$2 hba method old
+    hba=$(pg_get hba_file)
+    method=$(pg_get password_encryption)
+    [[ $method == scram-sha-256 ]] || method=md5
+    old=$(cat "$hba")
+    if [[ -n $(firewall_kind) ]]; then
+        step "Firewall: allow $who to port $port"
+        fw_rule "$port" add "$who" || { msg "The firewall rule couldn't be added. Nothing else was changed."; return 1; }
+    fi
+    pg_hba_add "$hba" "$who" "$method"
+    if ! pg_listen '*' || ! db_sql postgres <<<"SELECT pg_reload_conf()" >/dev/null; then
+        printf '%s\n' "$old" >"$hba"
+        [[ -z $(firewall_kind) ]] || fw_rule "$port" delete "$who" || true
+        msg "PostgreSQL didn't restart with the new setting, so it was put back. See the terminal output."
+        return 1
+    fi
+}
+
+db_remote() {
+    local eng=$1 name=MySQL choice fw bind port allowed ip who items note
+    [[ $eng == mysql ]] || name=PostgreSQL
     while true; do
+        port=$(db_port "$eng") || { msg "$name isn't answering."; return 0; }
         fw=$(firewall_kind)
-        allowed=$(fw_allowed)
-        bind=$(db_sql mysql <<<"SELECT @@bind_address" 2>/dev/null) || bind=unknown
-        choice=$(wt --menu "MySQL listens on: $bind\nFirewall: ${fw:-none running}\nAllowed to port 3306: $(echo ${allowed:-no rules})" 17 "$W" 4 \
+        allowed=$(db_allowed "$eng" "$port")
+        if [[ $eng == mysql ]]; then bind=$(db_sql mysql <<<"SELECT @@bind_address" 2>/dev/null) || bind=unknown
+        else bind=$(pg_get listen_addresses) || bind=unknown; fi
+        choice=$(wt --menu "$name listens on: $bind\nFirewall: ${fw:-none running}\nAllowed to port $port: $(echo ${allowed:-no rules})" 17 "$W" 4 \
             add "Whitelist an IP address" \
             any "Open to any IP address" \
             remove "Remove an allowed IP" \
             local "Close remote access (this server only)") || return 0
         case $choice in
             add)
-                [[ -n $fw ]] || { msg "No firewall is running (ufw or firewalld), so a whitelist can't be enforced: MySQL would be open to everyone. Nothing was changed.\n\nTurn a firewall on first, allowing SSH before anything else."; continue; }
+                # MySQL has no IP rules of its own here, so only a firewall can enforce a whitelist.
+                [[ -n $fw || $eng == postgres ]] || { msg "No firewall is running (ufw or firewalld), so a whitelist can't be enforced: MySQL would be open to everyone. Nothing was changed.\n\nTurn a firewall on first, allowing SSH before anything else."; continue; }
                 ip=$(wt --inputbox "IP address or range to allow (e.g. 203.0.113.5 or 203.0.113.0/24):" 9 "$W") || continue
                 valid_ip "$ip" || { msg "Not a valid IPv4 address or range: $ip"; continue; }
-                wt --yesno "Allow $ip to connect to MySQL?\n\n- firewall: allow $ip to port 3306$(grep -qx any <<<"$allowed" && printf '\n- remove the "open to any IP" rule')\n- MySQL listens on all addresses (restarts it if that changes)" 13 "$W" || continue
-                mysql_allow "$ip" || continue
-                if grep -qx any <<<"$allowed"; then fw_rule delete any || msg "The \"any IP\" rule couldn't be removed. See the terminal output."; fi
-                msg "$ip is allowed.\n\nThe MySQL user also needs that IP (or %) as its host: use \"Add a user\".\nA firewall at your VPS provider may need port 3306 opened too." ;;
+                ip=${ip%/32}
+                note="- firewall: allow $ip to port $port"
+                [[ -n $fw ]] || note="- no firewall is running: only pg_hba.conf limits who can log in"
+                [[ $eng == mysql ]] || note+="\n- pg_hba.conf: password logins from $ip"
+                ! grep -qx any <<<"$allowed" || note+="\n- remove the \"open to any IP\" rule"
+                wt --yesno "Allow $ip to connect to $name?\n\n$note\n- $name listens on all addresses (restarts it if that changes)" 14 "$W" || continue
+                if [[ $eng == mysql ]]; then mysql_allow "$ip" || continue; else pg_allow "$ip" "$port" || continue; fi
+                if grep -qx any <<<"$allowed"; then db_revoke "$eng" "$port" any || msg "The \"any IP\" rule couldn't be removed. See the terminal output."; fi
+                note="A firewall at your VPS provider may need port $port opened too."
+                [[ $eng != mysql ]] || note="The MySQL user also needs that IP (or %) as its host: use \"Add a user\".\n$note"
+                msg "$ip is allowed.\n\n$note" ;;
             any)
-                wt --defaultno --yesno "Open MySQL to ANY IP address?\n\nAnyone on the internet can then try to log in. Use strong passwords, or whitelist IPs instead." 12 "$W" || continue
-                mysql_allow any || continue
-                msg "MySQL is open to any IP.${fw:+\n\nFirewall rule added.}\n\nUsers need % (or the client's IP) as their host to connect from outside." ;;
+                wt --defaultno --yesno "Open $name to ANY IP address?\n\nAnyone on the internet can then try to log in. Use strong passwords, or whitelist IPs instead." 12 "$W" || continue
+                if [[ $eng == mysql ]]; then mysql_allow any || continue; else pg_allow any "$port" || continue; fi
+                note=""
+                [[ $eng != mysql ]] || note="\n\nUsers need % (or the client's IP) as their host to connect from outside."
+                msg "$name is open to any IP.${fw:+\n\nFirewall rule added.}$note" ;;
             remove)
                 items=()
                 for who in $allowed; do items+=("$who" ""); done
-                ((${#items[@]})) || { msg "No firewall rules for port 3306 to remove."; continue; }
+                ((${#items[@]})) || { msg "No rules for port $port to remove."; continue; }
                 who=$(wt --menu "Remove which?" 16 "$W" 8 "${items[@]}") || continue
-                wt --yesno "Stop allowing $who to port 3306?" 8 "$W" || continue
-                step "Firewall: remove $who"
-                if fw_rule delete "$who"; then msg "Removed $who."; else msg "Couldn't remove it. See the terminal output."; fi ;;
+                wt --yesno "Stop allowing $who to port $port?" 8 "$W" || continue
+                step "Remove $who"
+                if db_revoke "$eng" "$port" "$who"; then msg "Removed $who."; else msg "Couldn't remove it. See the terminal output."; fi ;;
             local)
-                wt --yesno "Close remote access?\n\n- MySQL listens on 127.0.0.1 only (restarts it)\n- remove the firewall rules for port 3306\n\nApps on this server keep working if they use localhost or 127.0.0.1." 13 "$W" || continue
-                mysql_bind 127.0.0.1 || { msg "MySQL didn't restart, so the setting was put back. See the terminal output."; continue; }
-                for who in $allowed; do fw_rule delete "$who" || true; done
-                msg "MySQL now accepts connections from this server only." ;;
+                wt --yesno "Close remote access?\n\n- $name listens on this server only (restarts it)\n- remove the remote rules for port $port\n\nApps on this server keep working if they use localhost or 127.0.0.1." 13 "$W" || continue
+                if [[ $eng == mysql ]]; then mysql_bind 127.0.0.1; else pg_listen localhost; fi || { msg "$name didn't restart, so the setting was put back. See the terminal output."; continue; }
+                for who in $allowed; do db_revoke "$eng" "$port" "$who" || true; done
+                msg "$name now accepts connections from this server only." ;;
         esac
     done
 }
 
 database_manager() {
-    local choice
+    local choice out
     while true; do
-        choice=$(wt --menu "Database Manager:" 10 "$W" 1 mysql "MySQL / MariaDB") || return 0
-        app_def mysql
-        app_installed || { msg "MySQL / MariaDB isn't installed. Install it from Applications first."; continue; }
-        mysql_login || continue
-        db_list mysql
-        db_users mysql
+        choice=$(wt --menu "Database Manager:" 11 "$W" 2 mysql "MySQL / MariaDB" postgres "PostgreSQL") || return 0
+        app_def "$choice"
+        app_installed || { msg "$NAME isn't installed. Install it from Applications first."; continue; }
+        if [[ $choice == mysql ]]; then
+            mysql_login || continue
+        else
+            out=$(db_sql postgres <<<"SELECT 1" 2>&1) || { msg "Can't connect to PostgreSQL:\n\n$out"; continue; }
+        fi
+        db_list "$choice"
+        db_users "$choice"
     done
 }
 
@@ -2063,7 +2184,7 @@ main() {
             4 "SSL certificates" \
             HDR "== Server ==" \
             5 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
-            6 "Database Manager (MySQL users, remote access)" \
+            6 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
             7 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
             8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
