@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.44.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.45.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -890,6 +890,14 @@ ESSENTIALS=(
     "npm:pdf-lib pdf-lib pdf-lib Create_and_edit_PDFs_in_Node.js_(global_npm)"
 )
 
+# Same fields as ESSENTIALS. On RHEL, EPEL's ffmpeg is the "ffmpeg-free" build (no H.264/H.265 encoder).
+VIDEO_TOOLS=(
+    "ffmpeg ffmpeg ffmpeg-free Convert,_cut_and_merge_video_(includes_ffprobe)"
+    "mediainfo mediainfo mediainfo Show_codec_and_track_details"
+    "sox sox sox Edit_and_convert_audio"
+    "gifsicle gifsicle gifsicle Create_and_optimize_GIFs"
+)
+
 essential_installed() {
     case $1 in
         php:*) php_has_ext "${1#php:}" ;;
@@ -898,19 +906,20 @@ essential_installed() {
     esac
 }
 
-essentials() {
+# tool_checklist <line...>: offer to install whichever of those tools are missing.
+tool_checklist() {
     local line cmd deb rhel desc items=() picked pkgs=() exts=() npms=() t pkg ok=1
-    for line in "${ESSENTIALS[@]}"; do
+    for line in "$@"; do
         read -r cmd deb rhel desc <<<"$line"
         essential_installed "$cmd" && continue
         items+=("$cmd" "${desc//_/ }" ON)
     done
-    ((${#items[@]})) || { msg "All essential tools are installed:\n\n$(for line in "${ESSENTIALS[@]}"; do read -r cmd _ _ desc <<<"$line"; printf '%-8s %s\n' "$cmd" "${desc//_/ }"; done)"; return 0; }
+    ((${#items[@]})) || { msg "All of these tools are installed:\n\n$(for line in "$@"; do read -r cmd _ _ desc <<<"$line"; printf '%-8s %s\n' "$cmd" "${desc//_/ }"; done)"; return 0; }
     picked=$(wt --checklist "Missing tools. Space toggles, Enter installs the checked ones:" 22 "$W" 14 "${items[@]}") || return 0
     picked=${picked//\"/}
     [[ -n $picked ]] || return 0
     for t in $picked; do
-        for line in "${ESSENTIALS[@]}"; do
+        for line in "$@"; do
             read -r cmd deb rhel desc <<<"$line"
             [[ $cmd == "$t" ]] || continue
             pkg=$([[ $OS == debian ]] && echo "$deb" || echo "$rhel")
@@ -2189,7 +2198,7 @@ plugin_paths() {
     row Chrome "$(chrome_path "$web_home/.cache/puppeteer")"
     row pdf-lib "$([[ -d $(npm root -g 2>/dev/null || echo /none)/pdf-lib ]] && echo "$(npm root -g)/pdf-lib")"
     row PM2 "$(command -v pm2 || true)"
-    for line in "${ESSENTIALS[@]}"; do
+    for line in "${ESSENTIALS[@]}" "${VIDEO_TOOLS[@]}"; do
         read -r cmd _ <<<"$line"
         [[ $cmd == *:* ]] && continue
         row "$cmd" "$(command -v "$cmd" || true)"
@@ -2211,15 +2220,17 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; essential_installed "$cmd" || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 17 "$W" 6 \
+        choice=$(wt --menu "Plugins / libraries:" 18 "$W" 7 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
+            video "Video tools: ffmpeg, mediainfo, sox, gifsicle ($(essential_installed ffmpeg && echo "ffmpeg installed" || echo "ffmpeg not installed"))" \
             gd "GD, PHP image processing ($(php_has_ext gd && echo installed || echo "not installed"))" \
             imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
             pm2 "PM2, process manager for Node apps ($(command -v pm2 >/dev/null && echo installed || echo "not installed"))" \
             paths "Show where each plugin is installed (paths)") || return 0
         case $choice in
-            essentials) essentials ;;
+            essentials) tool_checklist "${ESSENTIALS[@]}" ;;
+            video) tool_checklist "${VIDEO_TOOLS[@]}" ;;
             gd) php_ext_plugin GD gd ;;
             imagick) php_ext_plugin Imagick imagick ;;
             browsershot) browsershot ;;
@@ -2798,7 +2809,7 @@ main() {
             7 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
             8 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
-            9 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
+            9 "Plugins / libraries (tools, video, PHP extensions, PDF, PM2)" \
             10 "Migrate folder to/from another server (rsync/scp)" \
             11 "SSH key for GitHub/Bitbucket" \
             12 "Crontab Manager (Laravel scheduler, custom jobs)" \
