@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.46.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.47.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -891,43 +891,7 @@ ESSENTIALS=(
 )
 
 # Same fields as ESSENTIALS. On RHEL, EPEL's ffmpeg is the "ffmpeg-free" build (no H.264/H.265 encoder).
-VIDEO_TOOLS=(
-    "ffmpeg ffmpeg ffmpeg-free Convert,_cut_and_merge_video_(includes_ffprobe)"
-    "mediainfo mediainfo mediainfo Show_codec_and_track_details"
-    "sox sox sox Edit_and_convert_audio"
-    "gifsicle gifsicle gifsicle Create_and_optimize_GIFs"
-)
-
-# What the video editor app (FastAPI, ffmpeg, faster-whisper) needs. Its Python packages come from
-# its own requirements.txt, into a venv in its folder. No service or web server is set up.
-video_editor_libs() {
-    local pkgs note="" dir py owner args=()
-    if [[ $OS == debian ]]; then
-        pkgs=(ffmpeg fonts-liberation python3-venv python3-pip)
-    else
-        pkgs=(ffmpeg-free liberation-sans-fonts python3-pip)
-        note="\n\nThis system's ffmpeg-free can't export H.264 or H.265, which the video editor uses by default."
-    fi
-    wt --yesno "Install what the video editor needs?\n\n- ${pkgs[*]}\n- then its Python packages, into the app folder$note" 14 "$W" || return 0
-    step "Install ${pkgs[*]}"
-    pkg_install "${pkgs[@]}" || { msg "Install failed. See the terminal output."; return 0; }
-    dir=$(wt --inputbox "Folder of the video editor (with requirements.txt). Cancel to skip its Python packages." 10 "$W" /var/www/html/video-editor) || return 0
-    dir=${dir%/}
-    [[ $dir == /?* && -f $dir/requirements.txt ]] || { msg "No requirements.txt in $dir. Copy the app there, then run this again."; return 0; }
-    py=$(command -v python || command -v python3 || true)
-    "$py" -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
-        || { msg "The video editor needs Python 3.10 or newer. Switch version in Applications > Python, then run this again."; return 0; }
-    # A venv copied from another machine doesn't work, so an existing one is rebuilt.
-    [[ ! -f $dir/venv/pyvenv.cfg ]] || args=(--clear)
-    owner=$(stat -c %U "$dir")
-    step "Install the Python packages"
-    if runuser -u "$owner" -- "$py" -m venv ${args[@]+"${args[@]}"} "$dir/venv" \
-        && runuser -u "$owner" -- "$dir/venv/bin/pip" install --no-cache-dir -r "$dir/requirements.txt"; then
-        msg "Video editor libraries installed.\n\nTo try it:\ncd $dir && venv/bin/uvicorn main:app --port 8765\n\nIt has no login: don't open it to the internet without one."
-    else
-        msg "The Python packages couldn't be installed. See the terminal output."
-    fi
-}
+FFMPEG_TOOL="ffmpeg ffmpeg ffmpeg-free Convert,_cut_and_merge_video_(includes_ffprobe)"
 
 essential_installed() {
     case $1 in
@@ -2229,7 +2193,7 @@ plugin_paths() {
     row Chrome "$(chrome_path "$web_home/.cache/puppeteer")"
     row pdf-lib "$([[ -d $(npm root -g 2>/dev/null || echo /none)/pdf-lib ]] && echo "$(npm root -g)/pdf-lib")"
     row PM2 "$(command -v pm2 || true)"
-    for line in "${ESSENTIALS[@]}" "${VIDEO_TOOLS[@]}"; do
+    for line in "${ESSENTIALS[@]}" "$FFMPEG_TOOL"; do
         read -r cmd _ <<<"$line"
         [[ $cmd == *:* ]] && continue
         row "$cmd" "$(command -v "$cmd" || true)"
@@ -2251,10 +2215,9 @@ plugins() {
         [[ -n $(browsershot_todo "$(getent passwd "$WEB_USER" | cut -d: -f6)/.cache/puppeteer") ]] || state="installed"
         missing=0
         for line in "${ESSENTIALS[@]}"; do read -r cmd _ <<<"$line"; essential_installed "$cmd" || missing=$((missing + 1)); done
-        choice=$(wt --menu "Plugins / libraries:" 19 "$W" 8 \
+        choice=$(wt --menu "Plugins / libraries:" 18 "$W" 7 \
             essentials "Essential tools: zip, curl, rsync, htop, ncdu... ($([[ $missing == 0 ]] && echo "all installed" || echo "$missing missing"))" \
-            video "Video tools: ffmpeg, mediainfo, sox, gifsicle ($(essential_installed ffmpeg && echo "ffmpeg installed" || echo "ffmpeg not installed"))" \
-            videoeditor "Video editor app libraries (ffmpeg, fonts, Python packages)" \
+            ffmpeg "FFmpeg, video and audio processing ($(essential_installed ffmpeg && echo installed || echo "not installed"))" \
             gd "GD, PHP image processing ($(php_has_ext gd && echo installed || echo "not installed"))" \
             imagick "Imagick, PHP image processing ($(php_has_ext imagick && echo installed || echo "not installed"))" \
             browsershot "Browsershot, PDF for spatie/laravel-pdf ($state)" \
@@ -2262,8 +2225,7 @@ plugins() {
             paths "Show where each plugin is installed (paths)") || return 0
         case $choice in
             essentials) tool_checklist "${ESSENTIALS[@]}" ;;
-            video) tool_checklist "${VIDEO_TOOLS[@]}" ;;
-            videoeditor) video_editor_libs ;;
+            ffmpeg) tool_checklist "$FFMPEG_TOOL" ;;
             gd) php_ext_plugin GD gd ;;
             imagick) php_ext_plugin Imagick imagick ;;
             browsershot) browsershot ;;
@@ -2779,6 +2741,22 @@ swap_menu() {
     done
 }
 
+# Cron runs in the server's timezone, so backup and crontab times follow this.
+server_timezone() { timedatectl show -p Timezone --value 2>/dev/null || date +%Z; }
+
+set_timezone() {
+    local now tz
+    now=$(server_timezone)
+    tz=$(wt --inputbox "Server timezone (now: $now).\nScheduled backups and cron jobs run in this time." 10 "$W" Asia/Kuala_Lumpur) || return 0
+    [[ -n $tz && $tz != "$now" ]] || return 0
+    wt --yesno "Change the server timezone from $now to $tz?\n\nCron job times and new log and backup names follow it. A running database keeps the old time until it restarts, then NOW() changes too." 12 "$W" || return 0
+    step "Set timezone"
+    timedatectl set-timezone "$tz" || { msg "Could not set the timezone. Use a name like Asia/Kuala_Lumpur."; return 0; }
+    # cron only reads the timezone when it starts.
+    systemctl try-restart "$([[ $OS == debian ]] && echo cron || echo crond)" || true
+    msg "Timezone is now $tz ($(date '+%H:%M %Z'))."
+}
+
 # Version number of a command's "--version" output, or "not installed".
 tool_version() {
     local v
@@ -2828,7 +2806,7 @@ main() {
     while true; do
         # The menu scrolls on a short terminal, so the box and its buttons stay on screen.
         rows=$(tput lines 2>/dev/null || echo 25)
-        ((rows = rows > 29 ? 18 : rows - 12, rows < 4)) && rows=4
+        ((rows = rows > 30 ? 19 : rows - 12, rows < 4)) && rows=4
         # HDR rows are section headers; picking one does nothing.
         choice=$(wt --menu "$(server_summary)" 0 "$W" "$rows" \
             HDR "== Sites ==" \
@@ -2841,14 +2819,15 @@ main() {
             6 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
             7 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
             8 "Swap memory (add, remove)" \
+            9 "Timezone (now: $(server_timezone))" \
             HDR "== Tools ==" \
-            9 "Plugins / libraries (tools, video, PHP extensions, PDF, PM2)" \
-            10 "Migrate folder to/from another server (rsync/scp)" \
-            11 "SSH key for GitHub/Bitbucket" \
-            12 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            13 "Cloud storage (Dropbox)" \
-            14 "Backups (databases and files to cloud storage)" \
-            15 "Exit") || exit 0
+            10 "Plugins / libraries (tools, FFmpeg, PHP extensions, PDF, PM2)" \
+            11 "Migrate folder to/from another server (rsync/scp)" \
+            12 "SSH key for GitHub/Bitbucket" \
+            13 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            14 "Cloud storage (Dropbox)" \
+            15 "Backups (databases and files to cloud storage)" \
+            16 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
@@ -2858,13 +2837,14 @@ main() {
             6) applications ;;
             7) database_manager ;;
             8) swap_menu ;;
-            9) plugins ;;
-            10) migrate ;;
-            11) ssh_key ;;
-            12) crontab_manager ;;
-            13) cloud_storage ;;
-            14) backups ;;
-            15) exit 0 ;;
+            9) set_timezone ;;
+            10) plugins ;;
+            11) migrate ;;
+            12) ssh_key ;;
+            13) crontab_manager ;;
+            14) cloud_storage ;;
+            15) backups ;;
+            16) exit 0 ;;
         esac
     done
 }

@@ -22,7 +22,7 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
-The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server name), **Server** (applications, database manager, swap) and **Tools** (plugins, migrate, SSH key, crontab, cloud storage, backups). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
+The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server name), **Server** (applications, database manager, swap, timezone) and **Tools** (plugins, migrate, SSH key, crontab, cloud storage, backups). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site**, then:
@@ -52,14 +52,14 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server 
    - Nothing is ever uninstalled or deleted from here.
 8. **Plugins / libraries**:
    - **Essential tools**: a checklist of the missing ones among zip, unzip, curl, wget, rsync, scp, git, htop, ncdu, tree, jq, nano, cron, PHP DOMDocument (`php-xml`), the PHP `redis` extension (phpredis, without a Redis server) and the npm package `pdf-lib` (installed globally, with Node.js 22 first if there's no npm; a script finds it with `NODE_PATH=$(npm root -g)`, for `require` only); installs the checked ones (EPEL on RHEL).
-   - **Video tools**: a checklist of the missing ones among ffmpeg (with ffprobe), mediainfo, sox and gifsicle. On AlmaLinux/Rocky, ffmpeg is EPEL's `ffmpeg-free`, which has no H.264/H.265 encoder; for those, install ffmpeg from RPM Fusion yourself.
-   - **Video editor app libraries**: installs ffmpeg, Liberation fonts and Python venv/pip, then (if you give the app's folder) its `requirements.txt` into `<folder>/venv` as the folder's owner. Needs Python 3.10+. No service or web server is set up.
+   - **FFmpeg** (with ffprobe): installs it if missing. On AlmaLinux/Rocky it is EPEL's `ffmpeg-free`, which has no H.264/H.265 encoder; for those, install ffmpeg from RPM Fusion yourself.
    - **Paths**: lists where each plugin and tool is installed (binary, PHP extension file, global npm folder, browsers), or "not installed".
    - **GD** / **Imagick**: installs the PHP `gd` / `imagick` extension (with the libraries it needs) and restarts PHP. ImageMagick's default policy may still block PDF files.
    - **Browsershot** (PDF for spatie/laravel-pdf) shows whether it's installed. If not, it lists what it would do and asks first: install Node.js 22 (or upgrade Node older than 20, which Puppeteer needs), `npm install -g puppeteer`, and Chrome with its system libraries. **PM2** installs the Node process manager (Node.js 22 first if there's no Node) and sets it to start on boot for the user who ran servermanager; after starting your apps, run `pm2 save`.
 9. **Migrate folder**: send a folder from this server to another, or fetch one from another server. Enter `user@host`, SSH port, source and destination folders; the source folder's contents go into the destination. It uses rsync over SSH (one progress line for the whole transfer: percent, speed, time left; re-running resumes) and offers scp if rsync fails, for example when the other server has no rsync. Files with the same name are overwritten, nothing is deleted. Password prompts appear in the terminal.
 10. **Crontab Manager**: lists the enabled Laravel sites with `[installed]` or `[not installed]` for the scheduler cron. Pick one to install (`* * * * * cd '<folder>' && php artisan schedule:run >> /dev/null 2>&1`) or remove it; both ask first. **Add a custom cron job** takes a full cron line (5 time fields or `@daily` etc., then the command). **View** shows the crontab, and **Open ... in an editor** edits it with `crontab -e` (nano unless `VISUAL` or `EDITOR` is set; in nano, Ctrl+O then Enter saves and Ctrl+X exits). Everything goes in the web user's crontab (www-data / apache), and cron is enabled on boot.
 11. **Swap memory**: shows RAM and swap use. **Add** creates `/swapfile` (1-32 GB), turns it on and adds it to `/etc/fstab`; **Remove** turns it off and deletes it. Both ask first, and the original fstab is kept as `/etc/fstab.servermanager.bak`. Other swap is never touched.
+12. **Timezone**: changes the server timezone with `timedatectl` (suggests `Asia/Kuala_Lumpur`) and restarts cron, so backup and crontab times follow it. Asks first. A running database picks it up after its next restart.
 
 **Cloud storage** (Dropbox only for now):
 
