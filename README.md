@@ -71,15 +71,16 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Serv
 - **Databases**: all MySQL/MariaDB and PostgreSQL databases (the default, new ones included), only the ones you tick, or none. Each database is its own file.
 - **Files and folders**: the paths you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
 - **Frequency** (server time) turns a schedule on: daily at 00:00 or at 00:00 and 12:00 (kept 14 days), Sundays (kept 8 weeks), or the 1st of the month (kept 12 months). The schedules are `/etc/cron.d/servermanager-backup-databases` and `-files`, running `servermanager --backup databases|files` as root. A single schedule from before 1.38 is split into these two.
-- Uploads go to `servermanager/<hostname>/databases/<date_time>/` and `.../files/<date_time>/` in Dropbox. Old copies are removed only after a run with no failures. Folders uploaded before 1.38, directly under `<hostname>`, are never removed: delete them yourself. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
+- **Server name** (in the Backups menu, defaults to the hostname) names the Dropbox folder and the database files. Each server needs its own name.
+- Database dumps go to `servermanager/<server>/databases/<database>-<server>-<YYYY-MM-DD-HH-MM-SS>.sql.gz`, file archives to `servermanager/<server>/files/<date_time>/`. Old copies are removed only after a run with no failures. After renaming a server, what is already uploaded is no longer removed. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
 - Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.
 
 Restore (download the folder first). These overwrite the data they restore:
 
 ```bash
-gunzip -c mysql_shop.sql.gz | sudo mysql
-gunzip -c postgres_globals.sql.gz | sudo -u postgres psql
-sudo -u postgres createdb app && gunzip -c postgres_app.sql.gz | sudo -u postgres psql -d app
+gunzip -c shop-production-2026-10-11-00-15-06.sql.gz | sudo mysql
+gunzip -c postgres-globals-production-2026-10-11-00-15-06.sql.gz | sudo -u postgres psql
+sudo -u postgres createdb app && gunzip -c app-production-2026-10-11-00-15-06.sql.gz | sudo -u postgres psql -d app
 sudo tar -xzf files_1_var_www_html_shop_.env.tar.gz -C /
 ```
 
