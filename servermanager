@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.43.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.44.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -177,6 +177,8 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     f=$(mktemp); BACKUP_UPLOADED=$f; echo mine-production >"$f"
     [[ $(bk_mine <<<$'mine-production\nx-akudan-production') == mine-production ]] || { echo "FAIL: bk_mine"; exit 1; }
     rm -f "$f"
+    [[ $(bk_base files) == dropbox:servermanager/sites ]] && bk_valid_root "Apps/My App/servermanager" && ! bk_valid_root a/../b && ! bk_valid_root a//b \
+        || { echo "FAIL: bk_root"; exit 1; }
     bk_valid_server AkuDan-production && ! bk_valid_server 'a b' && ! bk_valid_server ../x || { echo "FAIL: bk_valid_server"; exit 1; }
     [[ $(bk_schedule daily2) == "0 0,12 * * *" && $(bk_keep_days monthly) == 365 ]] && ! bk_schedule x || { echo "FAIL: bk_schedule"; exit 1; }
     f=$(rclone_token $'--->\n{"access_token":"a","refresh_token":"r","expiry":"x"}\n<---End') || f=none
@@ -1785,8 +1787,11 @@ bk_migrate() {
 # The name used in Dropbox folders and database filenames.
 bk_server() { local n; n=$(bk_get server); echo "${n:-$(hostname)}"; }
 bk_valid_server() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+# The Dropbox folder that holds databases/ and sites/.
+bk_root() { local r; r=$(bk_get folder); echo "${r:-servermanager}"; }
+bk_valid_root() { [[ $1 =~ ^[A-Za-z0-9._\ -]+(/[A-Za-z0-9._\ -]+)*$ && /$1/ != */../* && /$1/ != */./* ]]; }
 # All servers share these folders; the server name is in each filename.
-bk_base() { if [[ $1 == databases ]]; then echo dropbox:servermanager/databases; else echo dropbox:servermanager/sites; fi; }
+bk_base() { if [[ $1 == databases ]]; then echo "dropbox:$(bk_root)/databases"; else echo "dropbox:$(bk_root)/sites"; fi; }
 # Of the names on stdin, keep those this server uploaded. Names alone can't tell servers apart
 # (server "production" also ends the files of "akudan-production").
 bk_mine() { grep -Fxf "$BACKUP_UPLOADED" 2>/dev/null || true; }
@@ -2125,6 +2130,21 @@ set_server_name() {
     msg "Server name: $name\n\nNew backups use this name in their filenames."
 }
 
+# An app that may only see its own Dropbox folder (under Apps/) can read backups put there.
+BACKUP_FOLDER_SUGGESTED="Apps/Azrain Backups/servermanager" # only pre-fills the box
+
+backup_folder() {
+    local folder saved
+    saved=$(bk_get folder)
+    folder=$(wt --inputbox "Dropbox folder for backups. databases/ and sites/ are created inside it." 9 "$W" "${saved:-$BACKUP_FOLDER_SUGGESTED}") || return 0
+    folder=${folder#/}
+    folder=${folder%/}
+    bk_valid_root "$folder" || { msg "Use letters, numbers, spaces, dots, underscores, dashes and / only."; return 0; }
+    [[ $folder != "$(bk_root)" ]] || return 0
+    bk_set folder "$folder"
+    msg "New backups go to $folder/.\n\nMove what is already uploaded there on dropbox.com (databases and sites folders), so old copies keep being cleaned up."
+}
+
 backups() {
     local choice
     while ! cloud_connected; do
@@ -2132,10 +2152,11 @@ backups() {
         cloud_storage
     done
     while true; do
-        choice=$(wt --menu "Backups to Dropbox (server: $(bk_server)):" 11 "$W" 2 \
+        choice=$(wt --menu "Backups to Dropbox (server: $(bk_server)):" 12 "$W" 3 \
             databases "Databases: $(bk_label "$(bk_frequency databases)")" \
-            files "Files and folders: $(bk_label "$(bk_frequency files)")") || return 0
-        backup_menu "$choice"
+            files "Files and folders: $(bk_label "$(bk_frequency files)")" \
+            folder "Dropbox folder: $(bk_root)") || return 0
+        if [[ $choice == folder ]]; then backup_folder; else backup_menu "$choice"; fi
     done
 }
 

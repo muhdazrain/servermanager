@@ -74,6 +74,7 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server 
 - **Server name** (main menu, defaults to the hostname) is shown at the top of the main menu and names the Dropbox folder and the database files. Each server needs its own name.
 - All servers share two folders: database dumps go to `servermanager/databases/<database>-<server>-<YYYY-MM-DD-HH-MM-SS>.sql.gz`, file archives to `servermanager/sites/<path>-<server>-<YYYY-MM-DD-HH-MM-SS>.tar.gz`. Each server removes only the old files it uploaded itself, listed in `/root/.servermanager-backup-uploaded`. Old copies are removed only after a run with no failures. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
 - **Webhook** (under Databases, optional): after database dumps are uploaded, POSTs `{"server", "backed_up_at", "backups": [{"database", "file", "size"}]}` to your https address with `Authorization: Bearer <token>`. A failed call is logged and doesn't fail the backup.
+- **Dropbox folder** (in the Backups menu, default `servermanager`) holds `databases/` and `sites/`. An app limited to its own folder can only read backups stored under it, for example `Apps/<app name>/servermanager`. After changing it, move the existing folders there.
 - Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.
 
 Restore (download the folder first). These overwrite the data they restore:
