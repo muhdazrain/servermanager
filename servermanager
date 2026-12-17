@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.39.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.40.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -2069,18 +2069,18 @@ backup_menu() {
     done
 }
 
-backup_server_name() {
+set_server_name() {
     local name owner
-    name=$(wt --inputbox "Name of this server, used for the Dropbox folder and database filenames.\nLetters, numbers, . _ - (no spaces). Use a different name on each server." 11 "$W" "$(bk_server)") || return 0
+    name=$(wt --inputbox "Name of this server, shown on the main menu and used for backups.\nLetters, numbers, . _ - (no spaces). Use a different name on each server." 11 "$W" "$(bk_server)") || return 0
     bk_valid_server "$name" || { msg "Use letters, numbers, dots, underscores and dashes only, with no spaces."; return 0; }
-    [[ $name != "$(bk_server)" ]] || return 0
     owner=$(bk_owner "$name")
     if [[ -n $owner && $owner != "$(hostname)" ]]; then
         wt --defaultno --yesno "$name is already used by server $owner.\n\nTake it over only if that server is gone: old backups in that folder will be cleaned up by this one." 12 "$W" || return 0
         rc rcat "dropbox:servermanager/$name/owner" <<<"$(hostname)" || { msg "Couldn't reach Dropbox."; return 0; }
     fi
+    [[ $name != "$(bk_server)" ]] || return 0
     bk_set server "$name"
-    msg "Server name: $name\n\nNew backups go to servermanager/$name/. Ones already uploaded stay where they are and are no longer cleaned up."
+    msg "Server name: $name\n\nNew backups go to servermanager/$name/ on Dropbox. Ones already uploaded stay where they are and are no longer cleaned up."
 }
 
 backups() {
@@ -2090,11 +2090,10 @@ backups() {
         cloud_storage
     done
     while true; do
-        choice=$(wt --menu "Backups to Dropbox:" 12 "$W" 3 \
-            name "Server name: $(bk_server)" \
+        choice=$(wt --menu "Backups to Dropbox (server: $(bk_server)):" 11 "$W" 2 \
             databases "Databases: $(bk_label "$(bk_frequency databases)")" \
             files "Files and folders: $(bk_label "$(bk_frequency files)")") || return 0
-        if [[ $choice == name ]]; then backup_server_name; else backup_menu "$choice"; fi
+        backup_menu "$choice"
     done
 }
 
@@ -2685,6 +2684,7 @@ tool_version() {
 # shortcut: the MySQL line reads mysqld or mariadbd, so it shows nothing when only a remote client is installed.
 server_summary() {
     # shellcheck disable=SC1091
+    echo "Server: $(bk_server)"
     echo "OS: $(. /etc/os-release && echo "$PRETTY_NAME")"
     echo "CPU cores: $(nproc)   RAM: $(free -h | awk '/^Mem:/ { print $2 }')   Disk free: $(df -h / | awk 'NR == 2 { print $4 " of " $2 }')"
     local my=mysqld
@@ -2721,7 +2721,7 @@ main() {
     while true; do
         # The menu scrolls on a short terminal, so the box and its buttons stay on screen.
         rows=$(tput lines 2>/dev/null || echo 25)
-        ((rows = rows > 28 ? 17 : rows - 11, rows < 4)) && rows=4
+        ((rows = rows > 29 ? 18 : rows - 12, rows < 4)) && rows=4
         # HDR rows are section headers; picking one does nothing.
         choice=$(wt --menu "$(server_summary)" 0 "$W" "$rows" \
             HDR "== Sites ==" \
@@ -2729,33 +2729,35 @@ main() {
             2 "Find site (vhost, SSL, folder)" \
             3 "Sites (enable, disable, delete)" \
             4 "SSL certificates" \
+            5 "Server name (now: $(bk_server))" \
             HDR "== Server ==" \
-            5 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
-            6 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
-            7 "Swap memory (add, remove)" \
+            6 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
+            7 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
+            8 "Swap memory (add, remove)" \
             HDR "== Tools ==" \
-            8 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
-            9 "Migrate folder to/from another server (rsync/scp)" \
-            10 "SSH key for GitHub/Bitbucket" \
-            11 "Crontab Manager (Laravel scheduler, custom jobs)" \
-            12 "Cloud storage (Dropbox)" \
-            13 "Backups (databases and files to cloud storage)" \
-            14 "Exit") || exit 0
+            9 "Plugins / libraries (tools, PHP extensions, PDF, PM2)" \
+            10 "Migrate folder to/from another server (rsync/scp)" \
+            11 "SSH key for GitHub/Bitbucket" \
+            12 "Crontab Manager (Laravel scheduler, custom jobs)" \
+            13 "Cloud storage (Dropbox)" \
+            14 "Backups (databases and files to cloud storage)" \
+            15 "Exit") || exit 0
         case $choice in
             1) deploy ;;
             2) find_site ;;
             3) sites ;;
             4) certs ;;
-            5) applications ;;
-            6) database_manager ;;
-            7) swap_menu ;;
-            8) plugins ;;
-            9) migrate ;;
-            10) ssh_key ;;
-            11) crontab_manager ;;
-            12) cloud_storage ;;
-            13) backups ;;
-            14) exit 0 ;;
+            5) set_server_name ;;
+            6) applications ;;
+            7) database_manager ;;
+            8) swap_menu ;;
+            9) plugins ;;
+            10) migrate ;;
+            11) ssh_key ;;
+            12) crontab_manager ;;
+            13) cloud_storage ;;
+            14) backups ;;
+            15) exit 0 ;;
         esac
     done
 }

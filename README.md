@@ -22,7 +22,7 @@ servermanager updates itself: each time it starts, it reads `VERSION` from the l
 servermanager
 ```
 
-The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Server** (applications, database manager, swap) and **Tools** (plugins, migrate, SSH key, crontab, cloud storage, backups). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
+The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server name), **Server** (applications, database manager, swap) and **Tools** (plugins, migrate, SSH key, crontab, cloud storage, backups). It shows the OS, CPU cores, total RAM, free disk space, and the PHP, MySQL/MariaDB, PostgreSQL, Python, Node.js and npm versions ("not installed" when missing; PostgreSQL is the `psql` version).
 
 1. First time: pick **SSH key for GitHub/Bitbucket** and add the key it shows to your GitHub/Bitbucket account (or as a deploy key).
 2. Pick **Deploy new site**, then:
@@ -71,7 +71,7 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Serv
 - **Databases**: all MySQL/MariaDB and PostgreSQL databases (the default, new ones included), only the ones you tick, or none. Each database is its own file.
 - **Files and folders**: the paths you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
 - **Frequency** (server time) turns a schedule on: daily at 00:00 or at 00:00 and 12:00 (kept 14 days), Sundays (kept 8 weeks), or the 1st of the month (kept 12 months). The schedules are `/etc/cron.d/servermanager-backup-databases` and `-files`, running `servermanager --backup databases|files` as root. A single schedule from before 1.38 is split into these two.
-- **Server name** (in the Backups menu, defaults to the hostname) names the Dropbox folder and the database files. Each server needs its own name.
+- **Server name** (main menu, defaults to the hostname) is shown at the top of the main menu and names the Dropbox folder and the database files. Each server needs its own name.
 - Database dumps go to `servermanager/<server>/databases/<database>-<server>-<YYYY-MM-DD-HH-MM-SS>.sql.gz`, file archives to `servermanager/<server>/files/<date_time>/`. Old copies are removed only after a run with no failures. After renaming a server, what is already uploaded is no longer removed. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
 - Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.
 
