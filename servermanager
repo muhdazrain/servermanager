@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.41.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.42.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1790,6 +1790,32 @@ bk_base() { if [[ $1 == databases ]]; then echo dropbox:servermanager/databases;
 # Of the names on stdin, keep those this server uploaded. Names alone can't tell servers apart
 # (server "production" also ends the files of "akudan-production").
 bk_mine() { grep -Fxf "$BACKUP_UPLOADED" 2>/dev/null || true; }
+bk_json() { local v=${1//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+
+# Tell the webhook which database dumps in folder $1 were uploaded. A failure is only logged.
+bk_notify() {
+    local dir=$1 url server file name db json=""
+    url=$(bk_get webhook_url)
+    [[ -n $url ]] || return 0
+    server=$(bk_server)
+    for file in "$dir"/*.sql.gz; do
+        [[ -f $file ]] || continue
+        name=${file##*/}
+        db=${name%-"$server"-????-??-??-??-??-??.sql.gz}
+        [[ $db != postgres-globals ]] || continue # PostgreSQL users, not a database
+        json+="${json:+,}{\"database\":$(bk_json "$db"),\"file\":$(bk_json "$name"),\"size\":$(($(wc -c <"$file")))}"
+    done
+    [[ -n $json ]] || return 0
+    # The token goes through a file descriptor, so it never shows in the process list.
+    if printf '{"server":%s,"backed_up_at":"%s","backups":[%s]}' "$(bk_json "$server")" "$(date +%Y-%m-%dT%H:%M:%S%z)" "$json" \
+        | curl -fsS -o /dev/null --max-time 30 --retry 2 -H @<(printf 'Authorization: Bearer %s\n' "$(bk_get webhook_token)") \
+            -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary @- "$url"; then
+        echo "Webhook sent"
+    else
+        echo "Webhook failed (the backup itself is fine)"
+    fi
+}
+
 # Of the backup names on stdin (<name>-YYYY-MM-DD-HH-MM-SS.sql.gz or .tar.gz),
 # print those older than the cutoff. Other names are never printed.
 bk_expired() {
@@ -1909,6 +1935,7 @@ backup_run() (
     echo "Upload to $base"
     rc copy "$tmp" "$base" || fail "upload failed"
     ls "$tmp" >>"$BACKUP_UPLOADED" || fail "can't record what was uploaded"
+    [[ $kind != databases ]] || bk_notify "$tmp"
     # Old copies go only after a complete run, so failures can't use up the good backups.
     ((ok)) || fail "some items failed (the rest was uploaded)"
     freq=$(bk_get "frequency_$kind")
@@ -2039,24 +2066,44 @@ backup_status() {
     rm -f "$tmp"
 }
 
+backup_webhook() {
+    local url token
+    url=$(wt --inputbox "Address to notify after database backups are uploaded (https://...).\nLeave empty to turn it off." 10 "$W" "$(bk_get webhook_url)") || return 0
+    if [[ -z $url ]]; then
+        bk_write 'index($0, ENVIRON["V"]) == 1' "webhook_"
+        msg "The webhook is off."
+        return 0
+    fi
+    [[ $url =~ ^https://[^[:space:]]+$ ]] || { msg "Use a full https:// address."; return 0; }
+    token=$(wt --passwordbox "Secret token the address expects:" 9 "$W") || return 0
+    [[ $token =~ ^[A-Za-z0-9._~+/=-]+$ ]] || { msg "The token can't be empty or contain spaces or quotes."; return 0; }
+    bk_set webhook_url "$url"
+    bk_set webhook_token "$token"
+    msg "Webhook saved. It's called after the next database backup."
+}
+
 # The menu for one kind of backup: databases or files.
 backup_menu() {
-    local kind=$1 choice freq what
+    local kind=$1 choice freq what extra=()
     while true; do
         freq=$(bk_frequency "$kind")
         what="Files and folders to back up"
         [[ $kind != databases ]] || what="Choose databases (now: $(bk_db_label))"
-        choice=$(wt --menu "Backups of $kind: $(bk_label "$freq")" 16 "$W" 5 \
+        extra=()
+        [[ $kind != databases ]] || extra=(webhook "Webhook: $([[ -n $(bk_get webhook_url) ]] && echo on || echo off)")
+        choice=$(wt --menu "Backups of $kind: $(bk_label "$freq")" 17 "$W" $((5 + ${#extra[@]} / 2)) \
             what "$what" \
             frequency "Frequency (turns the schedule on)" \
             now "Back up now" \
             status "Status and log" \
-            off "Turn off this schedule") || return 0
+            off "Turn off this schedule" \
+            ${extra[@]+"${extra[@]}"}) || return 0
         case $choice in
             what) if [[ $kind == databases ]]; then backup_databases; else backup_files; fi ;;
             frequency) backup_frequency "$kind" ;;
             now) if [[ $kind == files ]] || bk_need_login; then backup_now "$kind"; fi ;;
             status) backup_status "$kind" ;;
+            webhook) backup_webhook ;;
             off)
                 if wt --yesno "Turn off scheduled $kind backups? Files on Dropbox stay." 8 "$W"; then
                     rm -f "$(bk_cron "$kind")"
