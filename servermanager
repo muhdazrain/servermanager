@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.42.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.43.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -2066,9 +2066,12 @@ backup_status() {
     rm -f "$tmp"
 }
 
+BACKUP_WEBHOOK_DEFAULT=https://mymanager.raynprojects.online/api/servermanager/backups # only pre-fills the box
+
 backup_webhook() {
-    local url token
-    url=$(wt --inputbox "Address to notify after database backups are uploaded (https://...).\nLeave empty to turn it off." 10 "$W" "$(bk_get webhook_url)") || return 0
+    local url token saved
+    saved=$(bk_get webhook_url)
+    url=$(wt --inputbox "Address to notify after database backups are uploaded (https://...).\nLeave empty to turn it off." 10 "$W" "${saved:-$BACKUP_WEBHOOK_DEFAULT}") || return 0
     if [[ -z $url ]]; then
         bk_write 'index($0, ENVIRON["V"]) == 1' "webhook_"
         msg "The webhook is off."
