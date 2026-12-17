@@ -67,7 +67,7 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL), **Serv
 
 **Backups** (needs a working connection):
 
-- **What to back up**: all MySQL/MariaDB and PostgreSQL databases (on by default), plus files or folders you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
+- **What to back up**: all MySQL/MariaDB and PostgreSQL databases (the default, new ones included), only the ones you tick, or none, plus files or folders you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
 - **Frequency** (server time) turns backups on: daily at 00:00 or at 00:00 and 12:00 (kept 14 days), Sundays (kept 8 weeks), or the 1st of the month (kept 12 months). The schedule is `/etc/cron.d/servermanager-backup`, running `servermanager --backup` as root.
 - Uploads go to `servermanager/<hostname>/<date_time>/` in Dropbox. Old copies are removed only after a run with no failures. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup.log`).
 - Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.

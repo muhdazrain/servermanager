@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.36.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.37.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -159,6 +159,12 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(bk_get frequency) == weekly && $(bk_get path) == $'/a b/c\n/d' ]] && ! bk_databases || { echo "FAIL: bk settings"; cat "$f"; exit 1; }
     bk_del_path '/a b/c'
     [[ $(bk_get path) == /d && $(bk_get databases) == 0 ]] || { echo "FAIL: bk_del_path"; cat "$f"; exit 1; }
+    bk_db_mode 1 'mysql:a b' postgres:c
+    [[ $(bk_picked mysql) == "a b" && $(bk_db_names postgres) == c && $(bk_get path) == /d ]] && bk_wants mysql || { echo "FAIL: bk picked"; cat "$f"; exit 1; }
+    bk_db_mode 1 postgres:c
+    ! bk_wants mysql && bk_wants postgres || { echo "FAIL: bk_wants"; cat "$f"; exit 1; }
+    bk_db_mode 1
+    [[ -z $(bk_get db) ]] && bk_wants mysql || { echo "FAIL: bk all"; cat "$f"; exit 1; }
     rm -f "$f"
     [[ $(bk_expired 2026-01-15_0000 <<<$'2026-01-14_1200/\n2026-01-15_0000/\n2026-02-01_0000/\nphotos/\n2020-01-01/') == 2026-01-14_1200 ]] || { echo "FAIL: bk_expired"; exit 1; }
     [[ $(bk_schedule daily2) == "0 0,12 * * *" && $(bk_keep_days monthly) == 365 ]] && ! bk_schedule x || { echo "FAIL: bk_schedule"; exit 1; }
@@ -1694,6 +1700,26 @@ bk_set() { bk_write 'index($0, ENVIRON["V"]) == 1' "$1=" "$1=$2"; }
 bk_add_path() { bk_write '$0 == ENVIRON["V"]' "path=$1" "path=$1"; }
 bk_del_path() { bk_write '$0 == ENVIRON["V"]' "path=$1"; }
 bk_databases() { [[ $(bk_get databases) != 0 ]]; }
+# "db=<engine>:<name>" lines limit the backup to those databases; with none, all are backed up.
+bk_picked() { bk_get db | sed -n "s/^$1://p"; }
+bk_wants() { bk_databases && [[ -z $(bk_get db) || -n $(bk_picked "$1") ]]; }
+# bk_db_mode <1 or 0> [engine:name...]
+bk_db_mode() {
+    local db
+    bk_set databases "$1"
+    bk_write 'index($0, ENVIRON["V"]) == 1' "db="
+    shift
+    for db in "$@"; do bk_write '$0 == ENVIRON["V"]' "db=$db" "db=$db"; done
+}
+# Every database that can be backed up. PostgreSQL's own "postgres" database can hold data too.
+bk_db_all() {
+    if [[ $1 == mysql ]]; then
+        db_databases mysql
+    else
+        db_sql postgres <<<"SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1"
+    fi
+}
+bk_db_names() { if [[ -n $(bk_get db) ]]; then bk_picked "$1"; else bk_db_all "$1"; fi; }
 
 bk_schedule() {
     case $1 in
@@ -1741,8 +1767,10 @@ pg_as() { (cd / && runuser -u postgres -- "$@"); }
 bk_databases_to() {
     local dir=$1 list db ok=0
     app_def mysql
-    if app_installed; then
-        if list=$(db_databases mysql); then
+    if ! bk_wants mysql; then
+        :
+    elif app_installed; then
+        if list=$(bk_db_names mysql); then
             while IFS= read -r db; do
                 [[ -n $db ]] || continue
                 echo "MySQL: $db"
@@ -1752,10 +1780,15 @@ bk_databases_to() {
             echo "FAILED: can't log in to MySQL (set the login in Database Manager)"
             ok=1
         fi
+    elif [[ -n $(bk_picked mysql) ]]; then
+        echo "FAILED: MySQL databases are selected but MySQL isn't installed"
+        ok=1
     fi
     app_def postgres
-    if app_installed && id postgres >/dev/null 2>&1; then
-        if list=$(db_sql postgres <<<"SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1"); then
+    if ! bk_wants postgres; then
+        :
+    elif app_installed && id postgres >/dev/null 2>&1; then
+        if list=$(bk_db_names postgres); then
             while IFS= read -r db; do
                 [[ -n $db ]] || continue
                 echo "PostgreSQL: $db"
@@ -1766,6 +1799,9 @@ bk_databases_to() {
             echo "FAILED: can't connect to PostgreSQL"
             ok=1
         fi
+    elif [[ -n $(bk_picked postgres) ]]; then
+        echo "FAILED: PostgreSQL databases are selected but PostgreSQL isn't installed"
+        ok=1
     fi
     return "$ok"
 }
@@ -1824,7 +1860,44 @@ backup_now() {
 # MySQL needs the saved admin login to be dumped.
 bk_need_login() {
     app_def mysql
-    ! bk_databases || ! app_installed || mysql_login
+    ! bk_wants mysql || ! app_installed || mysql_login
+}
+
+bk_db_label() {
+    bk_databases || { echo "none"; return 0; }
+    [[ -n $(bk_get db) ]] && echo "$(bk_get db | wc -l | tr -d ' ') selected" || echo "all"
+}
+
+backup_databases() {
+    local choice engine list db state picked picks=() items=() h
+    choice=$(wt --menu "Databases to back up (now: $(bk_db_label)):" 11 "$W" 3 \
+        all "All databases, including new ones" pick "Only the ones I tick" none "No databases") || return 0
+    case $choice in
+        all)
+            bk_db_mode 1
+            bk_need_login || bk_db_mode 0 ;;
+        none) bk_db_mode 0 ;;
+        pick)
+            for engine in mysql postgres; do
+                app_def "$engine"
+                app_installed || continue
+                [[ $engine != mysql ]] || mysql_login || return 0
+                list=$(bk_db_all "$engine") || { msg "Couldn't list the $engine databases."; return 0; }
+                while IFS= read -r db; do
+                    [[ -n $db ]] || continue
+                    state=OFF
+                    [[ $'\n'$(bk_get db)$'\n' != *$'\n'"$engine:$db"$'\n'* ]] || state=ON
+                    items+=("$engine:$db" "" "$state")
+                done <<<"$list"
+            done
+            ((${#items[@]})) || { msg "There are no databases to choose from."; return 0; }
+            h=$(tput lines 2>/dev/null || echo 24)
+            ((h = h > 26 ? 22 : h - 4, h < 12)) && h=12
+            picked=$(wt --separate-output --checklist "Space ticks, Enter saves." "$h" "$W" "$((h - 8))" "${items[@]}") || return 0
+            [[ -n $picked ]] || { msg "Nothing ticked, so nothing changed."; return 0; }
+            while IFS= read -r db; do picks+=("$db"); done <<<"$picked"
+            bk_db_mode 1 "${picks[@]}" ;;
+    esac
 }
 
 backup_frequency() {
@@ -1850,17 +1923,11 @@ backup_frequency() {
 backup_what() {
     local choice items path folder pick p
     while true; do
-        items=(databases "All databases: $(bk_databases && echo on || echo off)" add "Add a file or folder")
+        items=(databases "Databases: $(bk_db_label)" add "Add a file or folder")
         while IFS= read -r path; do [[ -z $path ]] || items+=("$path" "(remove)"); done < <(bk_get path)
         choice=$(wt --menu "What to back up. Pick a path to remove it from the list." 18 "$W" 10 "${items[@]}") || return 0
         case $choice in
-            databases)
-                if bk_databases; then
-                    bk_set databases 0
-                else
-                    bk_set databases 1
-                    bk_need_login || bk_set databases 0
-                fi ;;
+            databases) backup_databases ;;
             add)
                 pick=(other "Type a path")
                 while read -r folder _; do
