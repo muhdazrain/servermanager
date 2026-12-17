@@ -72,7 +72,7 @@ The main menu is in three sections: **Sites** (deploy, find, sites, SSL, server 
 - **Files and folders**: the paths you add. Laravel `.env` and `storage/app` are offered as picks. `vendor` and `node_modules` are skipped.
 - **Frequency** (server time) turns a schedule on: daily at 00:00 or at 00:00 and 12:00 (kept 14 days), Sundays (kept 8 weeks), or the 1st of the month (kept 12 months). The schedules are `/etc/cron.d/servermanager-backup-databases` and `-files`, running `servermanager --backup databases|files` as root. A single schedule from before 1.38 is split into these two.
 - **Server name** (main menu, defaults to the hostname) is shown at the top of the main menu and names the Dropbox folder and the database files. Each server needs its own name.
-- Database dumps of all servers go to `servermanager/databases/<database>-<server>-<YYYY-MM-DD-HH-MM-SS>.sql.gz` (each server removes only the old files it uploaded itself, listed in `/root/.servermanager-backup-uploaded`), file archives to `servermanager/<server>/files/<date_time>/`. Old copies are removed only after a run with no failures. After renaming a server, what is already uploaded is no longer removed. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
+- All servers share two folders: database dumps go to `servermanager/databases/<database>-<server>-<YYYY-MM-DD-HH-MM-SS>.sql.gz`, file archives to `servermanager/sites/<path>-<server>-<YYYY-MM-DD-HH-MM-SS>.tar.gz`. Each server removes only the old files it uploaded itself, listed in `/root/.servermanager-backup-uploaded`. Old copies are removed only after a run with no failures. There's no alert when a run fails: see **Status and log** (`/var/log/servermanager-backup-databases.log` and `-files.log`).
 - Backups are not encrypted. Anyone with access to your Dropbox can read them, including `.env` passwords. MySQL users are not included.
 
 Restore (download the folder first). These overwrite the data they restore:
@@ -81,7 +81,7 @@ Restore (download the folder first). These overwrite the data they restore:
 gunzip -c shop-production-2026-10-11-00-15-06.sql.gz | sudo mysql
 gunzip -c postgres-globals-production-2026-10-11-00-15-06.sql.gz | sudo -u postgres psql
 sudo -u postgres createdb app && gunzip -c app-production-2026-10-11-00-15-06.sql.gz | sudo -u postgres psql -d app
-sudo tar -xzf files_1_var_www_html_shop_.env.tar.gz -C /
+sudo tar -xzf var_www_html_shop_.env-production-2026-10-11-00-15-06.tar.gz -C /
 ```
 
 AlmaLinux/RHEL differences:

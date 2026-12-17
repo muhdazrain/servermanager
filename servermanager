@@ -173,8 +173,7 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(bk_frequency databases) == weekly && $(bk_frequency files) == weekly && ! -f $BACKUP_CRON ]] \
         && grep -q -- '--backup files >>' "$(bk_cron files)" || { echo "FAIL: bk_migrate"; cat "$d"/*; exit 1; }
     rm -rf "$d"
-    [[ $(bk_expired 2026-01-15_0000 <<<$'2026-01-14_1200/\n2026-01-15_0000/\n2026-02-01_0000/\nphotos/\n2020-01-01/') == 2026-01-14_1200 ]] || { echo "FAIL: bk_expired"; exit 1; }
-    [[ $(bk_expired 2026-01-15_0000 <<<$'a b-prod-2026-01-14-23-59-59.sql.gz\nshop-prod-2026-01-15-00-00-00.sql.gz\nowner\nx-2020-01-01.sql.gz') == "a b-prod-2026-01-14-23-59-59.sql.gz" ]] || { echo "FAIL: bk_expired files"; exit 1; }
+    [[ $(bk_expired 2026-01-15_0000 <<<$'a b-prod-2026-01-14-23-59-59.sql.gz\nsite-prod-2026-01-14-00-00-00.tar.gz\nshop-prod-2026-01-15-00-00-00.sql.gz\n2020-01-01_0000/\nx-2020-01-01.sql.gz') == $'a b-prod-2026-01-14-23-59-59.sql.gz\nsite-prod-2026-01-14-00-00-00.tar.gz' ]] || { echo "FAIL: bk_expired"; exit 1; }
     f=$(mktemp); BACKUP_UPLOADED=$f; echo mine-production >"$f"
     [[ $(bk_mine <<<$'mine-production\nx-akudan-production') == mine-production ]] || { echo "FAIL: bk_mine"; exit 1; }
     rm -f "$f"
@@ -1697,7 +1696,7 @@ BACKUP_CONF=/root/.servermanager-backup.conf
 # Without a suffix, BACKUP_CRON is the single schedule used before 1.38.
 BACKUP_CRON=/etc/cron.d/servermanager-backup
 BACKUP_LOG=/var/log/servermanager-backup
-BACKUP_UPLOADED=/root/.servermanager-backup-uploaded # database files this server put on Dropbox
+BACKUP_UPLOADED=/root/.servermanager-backup-uploaded # backup files this server put on Dropbox
 BACKUP_LOCK=/run/servermanager-backup.lock
 
 # Settings are "key=value" lines, read as text and never run. "path" repeats.
@@ -1785,30 +1784,27 @@ bk_migrate() {
 
 # The name used in Dropbox folders and database filenames.
 bk_server() { local n; n=$(bk_get server); echo "${n:-$(hostname)}"; }
-bk_valid_server() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && $1 != databases ]]; }
-# Database files of all servers share one folder; file archives are per server.
-bk_base() { if [[ $1 == databases ]]; then echo dropbox:servermanager/databases; else echo "dropbox:servermanager/$(bk_server)/files"; fi; }
-# Of the names on stdin, keep those this server uploaded. Names alone can't tell servers apart
-# (server "production" also ends the files of "akudan-production").
-bk_mine() { grep -Fxf "$BACKUP_UPLOADED" 2>/dev/null || true; }
-bk_owner() { rc cat "dropbox:servermanager/$1/owner" 2>/dev/null || true; }
-# Two servers with one name would clean up each other's backups, so the folder records its owner.
+bk_valid_server() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+bk_owner() { rc cat "dropbox:servermanager/servers/$1" 2>/dev/null || true; }
+# Two servers with one name could overwrite each other's files, so each name records its owner.
 bk_claim() {
     local owner
     owner=$(bk_owner "$1")
     [[ -z $owner ]] || { [[ $owner == "$(hostname)" ]]; return; }
-    rc rcat "dropbox:servermanager/$1/owner" <<<"$(hostname)"
+    rc rcat "dropbox:servermanager/servers/$1" <<<"$(hostname)"
 }
-
-# Of the backup names on stdin (date folders, or <name>-YYYY-MM-DD-HH-MM-SS.sql.gz files),
+# All servers share these folders; the server name is in each filename.
+bk_base() { if [[ $1 == databases ]]; then echo dropbox:servermanager/databases; else echo dropbox:servermanager/sites; fi; }
+# Of the names on stdin, keep those this server uploaded. Names alone can't tell servers apart
+# (server "production" also ends the files of "akudan-production").
+bk_mine() { grep -Fxf "$BACKUP_UPLOADED" 2>/dev/null || true; }
+# Of the backup names on stdin (<name>-YYYY-MM-DD-HH-MM-SS.sql.gz or .tar.gz),
 # print those older than the cutoff. Other names are never printed.
 bk_expired() {
     local name time
-    local folder='^([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{4})$'
-    local file='-([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9]{2}-[0-9]{2})-[0-9]{2}\.sql\.gz$'
+    local file='-([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9]{2}-[0-9]{2})-[0-9]{2}\.(sql|tar)\.gz$'
     while IFS= read -r name; do
-        name=${name%/}
-        [[ $name =~ $folder || $name =~ $file ]] || continue
+        [[ $name =~ $file ]] || continue
         time=${BASH_REMATCH[2]}
         [[ ${BASH_REMATCH[1]}_${time//-/} < $1 ]] && echo "$name"
     done
@@ -1881,14 +1877,17 @@ bk_databases_to() {
 
 # One archive per chosen path. tar's status 1 only means a file changed while it was read.
 bk_files_to() {
-    local dir=$1 path file n=0 ok=0 status
+    local dir=$1 path file name stamp ok=0 status
+    stamp=$(date +%F-%H-%M-%S)
     while IFS= read -r path; do
         [[ -n $path ]] || continue
-        n=$((n + 1))
         [[ -e $path ]] || { echo "FAILED: $path does not exist"; ok=1; continue; }
         echo "Files: $path"
-        file=${path#/}
-        file="$dir/files_${n}_${file//\//_}.tar.gz"
+        name=${path#/}
+        name=${name//\//_}
+        # "/a_b" and "/a/b" flatten to the same name.
+        while [[ -e $dir/$name-$(bk_server)-$stamp.tar.gz ]]; do name+=_2; done
+        file="$dir/$name-$(bk_server)-$stamp.tar.gz"
         status=0
         tar -czf "$file" --exclude=vendor --exclude=node_modules -C / "${path#/}" || status=$?
         ((status < 2)) || { echo "FAILED: $path"; rm -f "$file"; ok=1; }
@@ -1915,14 +1914,11 @@ backup_run() (
     fi
     [[ -n $(ls -A "$tmp") ]] || fail "nothing was backed up"
     server=$(bk_server)
-    bk_claim "$server" || fail "the name $server is used by another server, change it under Backups > Server name"
+    bk_claim "$server" || fail "the name $server is used by another server, change it on the main menu under Server name"
     base=$(bk_base "$kind")
-    # Database dumps carry their time in the filename; file archives go in a folder per run.
-    dest=$base
-    [[ $kind == databases ]] || dest="$base/$(date +%F_%H%M)"
-    echo "Upload to $dest"
-    rc copy "$tmp" "$dest" || fail "upload failed"
-    [[ $kind != databases ]] || ls "$tmp" >>"$BACKUP_UPLOADED" || fail "can't record what was uploaded"
+    echo "Upload to $base"
+    rc copy "$tmp" "$base" || fail "upload failed"
+    ls "$tmp" >>"$BACKUP_UPLOADED" || fail "can't record what was uploaded"
     # Old copies go only after a complete run, so failures can't use up the good backups.
     ((ok)) || fail "some items failed (the rest was uploaded)"
     freq=$(bk_get "frequency_$kind")
@@ -1930,9 +1926,9 @@ backup_run() (
     while IFS= read -r old; do
         [[ -n $old ]] || continue
         echo "Remove old backup $old"
-        if [[ $old == *.sql.gz ]]; then rc deletefile "$base/$old"; else rc purge "$base/$old"; fi || echo "Couldn't remove $old"
-    done < <(rc lsf "$base" | if [[ $kind == databases ]]; then bk_mine; else cat; fi | bk_expired "$cutoff")
-    echo "RESULT: OK on $(date '+%F %T'), $dest"
+        rc deletefile "$base/$old" || echo "Couldn't remove $old"
+    done < <(rc lsf "$base" | bk_mine | bk_expired "$cutoff")
+    echo "RESULT: OK on $(date '+%F %T'), $base"
 )
 
 backup_now() {
@@ -2044,11 +2040,7 @@ backup_status() {
         echo
         base=$(bk_base "$kind")
         echo "On Dropbox (${base#dropbox:}):"
-        if [[ $kind == databases ]]; then
-            rc lsf "$base" 2>&1 | bk_mine | sed 's/^/  /' || true
-        else
-            rc lsf "$base" 2>&1 | sed 's/^/  /' || true
-        fi
+        rc lsf "$base" 2>&1 | bk_mine | sed 's/^/  /' || true
         echo
         echo "End of $log:"
         tail -n 15 "$log" 2>/dev/null || true
@@ -2090,12 +2082,12 @@ set_server_name() {
     bk_valid_server "$name" || { msg "Use letters, numbers, dots, underscores and dashes only, with no spaces."; return 0; }
     owner=$(bk_owner "$name")
     if [[ -n $owner && $owner != "$(hostname)" ]]; then
-        wt --defaultno --yesno "$name is already used by server $owner.\n\nTake it over only if that server is gone: old backups in that folder will be cleaned up by this one." 12 "$W" || return 0
-        rc rcat "dropbox:servermanager/$name/owner" <<<"$(hostname)" || { msg "Couldn't reach Dropbox."; return 0; }
+        wt --defaultno --yesno "$name is already used by server $owner.\n\nTake it over only if that server is gone: both would write files with the same names." 12 "$W" || return 0
+        rc rcat "dropbox:servermanager/servers/$name" <<<"$(hostname)" || { msg "Couldn't reach Dropbox."; return 0; }
     fi
     [[ $name != "$(bk_server)" ]] || return 0
     bk_set server "$name"
-    msg "Server name: $name\n\nNew backups use this name. File backups already uploaded under the old name are no longer cleaned up."
+    msg "Server name: $name\n\nNew backups use this name in their filenames."
 }
 
 backups() {
