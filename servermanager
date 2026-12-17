@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.40.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.41.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -1785,14 +1785,6 @@ bk_migrate() {
 # The name used in Dropbox folders and database filenames.
 bk_server() { local n; n=$(bk_get server); echo "${n:-$(hostname)}"; }
 bk_valid_server() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
-bk_owner() { rc cat "dropbox:servermanager/servers/$1" 2>/dev/null || true; }
-# Two servers with one name could overwrite each other's files, so each name records its owner.
-bk_claim() {
-    local owner
-    owner=$(bk_owner "$1")
-    [[ -z $owner ]] || { [[ $owner == "$(hostname)" ]]; return; }
-    rc rcat "dropbox:servermanager/servers/$1" <<<"$(hostname)"
-}
 # All servers share these folders; the server name is in each filename.
 bk_base() { if [[ $1 == databases ]]; then echo dropbox:servermanager/databases; else echo dropbox:servermanager/sites; fi; }
 # Of the names on stdin, keep those this server uploaded. Names alone can't tell servers apart
@@ -1913,8 +1905,6 @@ backup_run() (
         bk_databases_to "$tmp" || ok=0
     fi
     [[ -n $(ls -A "$tmp") ]] || fail "nothing was backed up"
-    server=$(bk_server)
-    bk_claim "$server" || fail "the name $server is used by another server, change it on the main menu under Server name"
     base=$(bk_base "$kind")
     echo "Upload to $base"
     rc copy "$tmp" "$base" || fail "upload failed"
@@ -2077,14 +2067,9 @@ backup_menu() {
 }
 
 set_server_name() {
-    local name owner
-    name=$(wt --inputbox "Name of this server, shown on the main menu and used for backups.\nLetters, numbers, . _ - (no spaces). Use a different name on each server." 11 "$W" "$(bk_server)") || return 0
+    local name
+    name=$(wt --inputbox "Name of this server, shown on the main menu and used for backups.\nLetters, numbers, . _ - (no spaces). Use a different name on each server, or their backups can overwrite each other." 11 "$W" "$(bk_server)") || return 0
     bk_valid_server "$name" || { msg "Use letters, numbers, dots, underscores and dashes only, with no spaces."; return 0; }
-    owner=$(bk_owner "$name")
-    if [[ -n $owner && $owner != "$(hostname)" ]]; then
-        wt --defaultno --yesno "$name is already used by server $owner.\n\nTake it over only if that server is gone: both would write files with the same names." 12 "$W" || return 0
-        rc rcat "dropbox:servermanager/servers/$name" <<<"$(hostname)" || { msg "Couldn't reach Dropbox."; return 0; }
-    fi
     [[ $name != "$(bk_server)" ]] || return 0
     bk_set server "$name"
     msg "Server name: $name\n\nNew backups use this name in their filenames."
