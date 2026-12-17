@@ -2,7 +2,7 @@
 # servermanager: deploy sites (git clone, Apache vhost, certbot, Laravel setup) from a whiptail TUI.
 set -euo pipefail
 
-VERSION="1.47.0"  # bump on every release and tag the commit vX.Y.Z
+VERSION="1.48.0"  # bump on every release and tag the commit vX.Y.Z
 TITLE="Server Manager v$VERSION"
 REPO="muhdazrain/servermanager"
 INSTALLED=/usr/local/bin/servermanager
@@ -171,7 +171,7 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     bk_set frequency weekly; bk_add_path /d; : >"$BACKUP_CRON"
     bk_migrate
     [[ $(bk_frequency databases) == weekly && $(bk_frequency files) == weekly && ! -f $BACKUP_CRON ]] \
-        && grep -q -- '--backup files >>' "$(bk_cron files)" || { echo "FAIL: bk_migrate"; cat "$d"/*; exit 1; }
+        && grep -q -- '--backup files --scheduled >>' "$(bk_cron files)" || { echo "FAIL: bk_migrate"; cat "$d"/*; exit 1; }
     rm -rf "$d"
     [[ $(bk_expired 2026-01-15_0000 <<<$'a b-prod-2026-01-14-23-59-59.sql.gz\nsite-prod-2026-01-14-00-00-00.tar.gz\nshop-prod-2026-01-15-00-00-00.sql.gz\n2020-01-01_0000/\nx-2020-01-01.sql.gz') == $'a b-prod-2026-01-14-23-59-59.sql.gz\nsite-prod-2026-01-14-00-00-00.tar.gz' ]] || { echo "FAIL: bk_expired"; exit 1; }
     f=$(mktemp); BACKUP_UPLOADED=$f; echo mine-production >"$f"
@@ -180,7 +180,9 @@ DB_USERNAME=\"it's\\\"x\"" ]] || { echo "FAIL: set_env"; cat "$f"; exit 1; }
     [[ $(bk_base files) == dropbox:servermanager/sites ]] && bk_valid_root "Apps/My App/servermanager" && ! bk_valid_root a/../b && ! bk_valid_root a//b \
         || { echo "FAIL: bk_root"; exit 1; }
     bk_valid_server AkuDan-production && ! bk_valid_server 'a b' && ! bk_valid_server ../x || { echo "FAIL: bk_valid_server"; exit 1; }
-    [[ $(bk_schedule daily2) == "0 0,12 * * *" && $(bk_keep_days monthly) == 365 ]] && ! bk_schedule x || { echo "FAIL: bk_schedule"; exit 1; }
+    bk_due daily2 "17 4 12 00" && bk_due weekly "20 7 00 14" && bk_due monthly "01 4 00 00" && ! bk_due daily1 "17 4 12 00" \
+        && ! bk_due daily2 "17 4 12 15" && ! bk_due weekly "17 4 00 00" && ! bk_due x "01 7 00 00" && [[ $(bk_keep_days monthly) == 365 ]] \
+        || { echo "FAIL: bk_due"; exit 1; }
     f=$(rclone_token $'--->\n{"access_token":"a","refresh_token":"r","expiry":"x"}\n<---End') || f=none
     [[ $f == '{"access_token":"a","refresh_token":"r","expiry":"x"}' ]] && ! rclone_token '{"access_token":"a"}' >/dev/null || { echo "FAIL: rclone_token"; echo "$f"; exit 1; }
     # Database Manager never deletes users or databases. The pattern is split so this line doesn't match itself.
@@ -1741,12 +1743,17 @@ bk_db_all() {
 }
 bk_db_names() { if [[ -n $(bk_get db) ]]; then bk_picked "$1"; else bk_db_all "$1"; fi; }
 
-bk_schedule() {
+# Cron runs in server time, so it wakes the script every 15 minutes and this picks the run
+# in the app's timezone. $2 is "day-of-month weekday hour minute", default now.
+bk_due() {
+    local d u h m
+    read -r d u h m <<<"${2:-$(date '+%d %u %H %M')}"
+    ((10#$m < 15)) || return 1
     case $1 in
-        daily1) echo "0 0 * * *" ;;
-        daily2) echo "0 0,12 * * *" ;;
-        weekly) echo "0 0 * * 0" ;;
-        monthly) echo "0 0 1 * *" ;;
+        daily1) [[ $h == 00 ]] ;;
+        daily2) [[ $h == 00 || $h == 12 ]] ;;
+        weekly) [[ $u == 7 && $h == 00 ]] ;;
+        monthly) [[ $d == 01 && $h == 00 ]] ;;
         *) return 1 ;;
     esac
 }
@@ -1771,7 +1778,7 @@ bk_frequency() { [[ ! -f $(bk_cron "$1") ]] || bk_get "frequency_$1"; }
 bk_write_cron() {
     local line
     bk_set "frequency_$1" "$2"
-    line="$(bk_schedule "$2") root $INSTALLED --backup $1 >>$(bk_log "$1") 2>&1"
+    line="*/15 * * * * root $INSTALLED --backup $1 --scheduled >>$(bk_log "$1") 2>&1"
     printf '# Written by servermanager (Backups).\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n%s\n' "$line" >"$(bk_cron "$1")"
     chmod 644 "$(bk_cron "$1")"
 }
@@ -1781,7 +1788,7 @@ bk_migrate() {
     local freq
     [[ -f $BACKUP_CRON ]] || return 0
     freq=$(bk_get frequency)
-    if bk_schedule "$freq" >/dev/null; then
+    if [[ $freq =~ ^(daily1|daily2|weekly|monthly)$ ]]; then
         ! bk_databases || bk_write_cron databases "$freq"
         [[ -z $(bk_get path) ]] || bk_write_cron files "$freq"
     fi
@@ -2025,7 +2032,7 @@ backup_frequency() {
     fi
     systemctl enable --now "$([[ $OS == debian ]] && echo cron || echo crond)" || true
     bk_write_cron "$kind" "$freq"
-    msg "Scheduled $kind backups are on: $(bk_label "$freq") (server time, $(date +%Z)).\n\nUse \"Back up now\" to check it works."
+    msg "Scheduled $kind backups are on: $(bk_label "$freq") (${TZ:-server time}, $(date +%Z)).\n\nUse \"Back up now\" to check it works."
 }
 
 backup_files() {
@@ -2061,7 +2068,7 @@ backup_status() {
     freq=$(bk_frequency "$kind")
     log=$(bk_log "$kind")
     {
-        echo "Schedule: $(bk_label "$freq") (server time zone: $(date +%Z))"
+        echo "Schedule: $(bk_label "$freq") (${TZ:-server time}, $(date +%Z))"
         echo "Last:     $(grep '^RESULT:' "$log" 2>/dev/null | tail -n 1 | sed 's/^RESULT: //' || true)"
         echo
         base=$(bk_base "$kind")
@@ -2741,20 +2748,26 @@ swap_menu() {
     done
 }
 
-# Cron runs in the server's timezone, so backup and crontab times follow this.
-server_timezone() { timedatectl show -p Timezone --value 2>/dev/null || date +%Z; }
+# servermanager's own timezone (backup times, names and logs). The server's clock is never changed.
+load_timezone() {
+    local tz
+    tz=$(bk_get timezone)
+    if [[ -n $tz ]]; then export TZ=$tz; else unset TZ; fi
+}
 
 set_timezone() {
-    local now tz
-    now=$(server_timezone)
-    tz=$(wt --inputbox "Server timezone (now: $now).\nScheduled backups and cron jobs run in this time." 10 "$W" Asia/Kuala_Lumpur) || return 0
-    [[ -n $tz && $tz != "$now" ]] || return 0
-    wt --yesno "Change the server timezone from $now to $tz?\n\nCron job times and new log and backup names follow it. A running database keeps the old time until it restarts, then NOW() changes too." 12 "$W" || return 0
-    step "Set timezone"
-    timedatectl set-timezone "$tz" || { msg "Could not set the timezone. Use a name like Asia/Kuala_Lumpur."; return 0; }
-    # cron only reads the timezone when it starts.
-    systemctl try-restart "$([[ $OS == debian ]] && echo cron || echo crond)" || true
-    msg "Timezone is now $tz ($(date '+%H:%M %Z'))."
+    local tz kind freq
+    tz=$(bk_get timezone)
+    tz=$(wt --inputbox "Timezone for servermanager's backups. The server's time is not changed.\nLeave empty to use server time." 10 "$W" "${tz:-Asia/Kuala_Lumpur}") || return 0
+    [[ -z $tz || ($tz != *..* && -f /usr/share/zoneinfo/$tz) ]] || { msg "Unknown timezone. Use a name like Asia/Kuala_Lumpur."; return 0; }
+    bk_set timezone "$tz"
+    load_timezone
+    # Schedules written before 1.48 run in server time until rewritten.
+    for kind in databases files; do
+        freq=$(bk_frequency "$kind")
+        [[ -z $freq ]] || bk_write_cron "$kind" "$freq"
+    done
+    msg "Backups now use ${tz:-server time} ($(date '+%H:%M %Z'))."
 }
 
 # Version number of a command's "--version" output, or "not installed".
@@ -2781,9 +2794,11 @@ server_summary() {
 main() {
     [[ ${1:-} == --selftest ]] && { selftest; exit 0; }
     [[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+    load_timezone
     # The scheduled run (cron): no dialogs and no self-update.
     if [[ ${1:-} == --backup ]]; then
         local kind failed=0
+        [[ ${3:-} != --scheduled ]] || bk_due "$(bk_get "frequency_$2")" || exit 0
         bk_migrate
         # A schedule written before 1.38 passes no kind: run whatever is scheduled.
         for kind in ${2:-databases files}; do
@@ -2819,7 +2834,7 @@ main() {
             6 "Applications (web servers, PHP, databases, Redis, Node, Python)" \
             7 "Database Manager (MySQL, PostgreSQL: users, remote access)" \
             8 "Swap memory (add, remove)" \
-            9 "Timezone (now: $(server_timezone))" \
+            9 "Backup timezone (now: ${TZ:-server time})" \
             HDR "== Tools ==" \
             10 "Plugins / libraries (tools, FFmpeg, PHP extensions, PDF, PM2)" \
             11 "Migrate folder to/from another server (rsync/scp)" \
